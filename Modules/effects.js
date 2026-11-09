@@ -66,7 +66,13 @@ class EQProcessor extends AudioWorkletProcessor {
 
     calcCoeffs(type, freq, gainDb, q) {
         const A = Math.pow(10, gainDb / 40);
-        const w = this.constPI_SR * freq; // Optimized
+        // Above Nyquist, tan(pi*f/sr) turns negative and the SVF poles leave
+        // the unit circle (NaN/Inf output). Keep every band just below Nyquist.
+        const sr = (this.sr > 0) ? this.sr : 48000;
+        const piSr = (this.sr > 0) ? this.constPI_SR : Math.PI / 48000;
+        const safeFreq = Number.isFinite(freq) ? freq : 1000;
+        const nyquistLimited = Math.max(10, Math.min(safeFreq, sr * 0.49));
+        const w = piSr * nyquistLimited;
         const cosW = Math.cos(w);
         const sinW = Math.sin(w);
         
@@ -125,6 +131,14 @@ class EQProcessor extends AudioWorkletProcessor {
         f[7]=p.p6Freq[0]; gn[7]=p.p6Gain[0]; qq[7]=p.p6Q[0];
         f[8]=p.hsFreq[0]; gn[8]=p.hsGain[0]; qq[8]=0.707;
         f[9]=p.hcFreq[0]; gn[9]=0; qq[9]=0.707;
+
+        // Never let a band reach or cross Nyquist. At 22.05/32 kHz the default
+        // 20 kHz high-cut is above Nyquist and used to drive the SVF unstable.
+        const maxFreq = Math.max(10, this.sr * 0.49);
+        for (let b = 0; b < 10; b++) {
+            const value = f[b];
+            f[b] = Number.isFinite(value) ? Math.max(10, Math.min(maxFreq, value)) : 1000;
+        }
 
         // Coefficients are identical across channels: compute once per block.
         // Shelf/peak bands at 0 dB are unity -> bypass them entirely.
