@@ -162,3 +162,35 @@ test('a project from before the master bus was saved leaves it alone', async () 
     assert.equal(state.masterMixVolume, 1.0, 'the live level must stay where the user set it');
     assert.deepEqual(errors, []);
 });
+
+test('a project with a corrupt tempo grid is clamped on load', async () => {
+    const { state, errors, load } = createHarness();
+
+    await load({
+        projectName: 'Bad Grid',
+        bpm: -40,
+        timeSig: { num: -8, den: 0 },
+        bars: 1e9,
+        inputLatencyMs: 'nope',
+        loops: []
+    });
+
+    assert.deepEqual(errors, [], 'the load must not fall into its project-level catch');
+    assert.equal(state.bpm, 10, 'tempo is held at the slider floor');
+    assert.equal(state.timeSig.num, 1, 'a negative numerator becomes 1');
+    assert.equal(state.timeSig.den, 1, 'a zero denominator becomes 1');
+    assert.equal(state.bars, 64, 'bar count is capped');
+    assert.equal(state.inputLatencyMs, 0, 'an unparsable latency correction becomes zero');
+});
+
+test('a project missing its tempo fields falls back to 120 BPM 4/4 2 bars', async () => {
+    const { state, errors, load } = createHarness();
+
+    await load({ projectName: 'No Grid', loops: [] });
+
+    assert.deepEqual(errors, []);
+    assert.equal(state.bpm, 120);
+    assert.equal(state.timeSig.num, 4);
+    assert.equal(state.timeSig.den, 4);
+    assert.equal(state.bars, 2);
+});

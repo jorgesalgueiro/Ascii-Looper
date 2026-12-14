@@ -384,7 +384,11 @@ registerProcessor('native-source-processor', NativeSourceProcessor);
             const now = (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now();
             const sent = message.sentFrames || 0;
             const previous = this._renderSample;
-            if (!previous) {
+            // A bridge reconnect (or a worker restart) resets the frame counter
+            // to zero. Re-baseline instead of reading the backwards jump as a
+            // sub-real-time delta, which used to paint the status bar red and
+            // trip a false [RENDER STARVED] warning.
+            if (!previous || sent < previous.sentFrames) {
                 this._renderSample = { at: now, sentFrames: sent };
                 return;
             }

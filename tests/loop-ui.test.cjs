@@ -486,3 +486,24 @@ test('loop names and full/chain preset names are escaped in both text and attrib
     assert.deepEqual(Object.keys(state.globalPresets), [name]);
     assert.deepEqual(Object.keys(state.fxPresets), [name]);
 });
+
+test('updateStatus tolerates missing transport nodes and a stale recording loop id', () => {
+    const { ui, state, document } = createHarness();
+    document.body = { classList: { add() {}, remove() {}, toggle() {} } };
+    ui.getActiveCount = () => 0;
+    // No #activeCount/#recStatus in this DOM. The recorded loop was deleted
+    // while the global flag still pointed at it.
+    Object.assign(state, {
+        isRecording: true,
+        recordingLoopId: 7,
+        masterRecording: false,
+        masterChunks: [],
+        undoStack: [],
+        redoStack: [],
+        globalOverdubMode: false,
+        globalSubstituteMode: false,
+        globalSusMode: false
+    });
+
+    assert.doesNotThrow(() => ui.updateStatus());
+});

@@ -112,3 +112,24 @@ test('render load is the sink production rate relative to the device rate', () =
     native._onWorkerMessage({ type: 'stats', sentFrames: 48000 + 28800 });
     assert.equal(Math.round(native.renderLoad * 100), 60);
 });
+
+test('a bridge reconnect that resets sentFrames re-baselines instead of reading 0 %', () => {
+    let now = 0;
+    const { native } = harness({}, { performance: { now: () => now } });
+    native.info = { sampleRate: 48000 };
+    native._onWorkerMessage({ type: 'stats', sentFrames: 0 });
+    now = 1000;
+    native._onWorkerMessage({ type: 'stats', sentFrames: 48000 });
+    assert.equal(Math.round(native.renderLoad * 100), 100);
+
+    // The worker restarted and its frame counter began again at zero.
+    now = 2000;
+    native._onWorkerMessage({ type: 'stats', sentFrames: 1200 });
+    assert.equal(Math.round(native.renderLoad * 100), 100,
+        'the backwards jump must keep the last real measurement, not report a stall');
+
+    // Measurement resumes from the new baseline.
+    now = 3000;
+    native._onWorkerMessage({ type: 'stats', sentFrames: 1200 + 48000 });
+    assert.equal(Math.round(native.renderLoad * 100), 100);
+});

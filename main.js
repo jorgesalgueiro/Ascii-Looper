@@ -6,7 +6,7 @@
 // MODULE 1: CONSTANTS & GLOBALS
 // =============================================
 
-const VERSION = "v0.76.19"; // Version aligned with blueprint
+const VERSION = "v0.76.20"; // Version aligned with blueprint
 let MAX_LOOPS = 10;
 const SAMPLER_HOTKEYS = ['a', 's', 'd', 'f', 'g', 'h', 'j', 'k', 'l', 'ç']; // Specific to Sampler Tracks
 const AUDIO_FORMATS= {
@@ -777,8 +777,10 @@ class App {
             // Final check and user notification
             if (state.audioContext && state.audioContext.state === 'suspended') {
                 console.warn('Audio context still suspended after initialization. User may need to interact with the page.');
-                // Show a subtle notification to the user
-                const statusEl = document.getElementById('status');
+                // Show a subtle notification to the user. The transport has no
+                // `#status` node, so fall back to the project status line that
+                // the top bar actually renders.
+                const statusEl = document.getElementById('status') || document.getElementById('projectStatus');
                 if (statusEl) {
                     const originalText = statusEl.textContent;
                     statusEl.textContent = '⚠️ Click anywhere to enable audio';

@@ -394,7 +394,10 @@ registerProcessor('dropout-detector-processor', DropoutDetectorProcessor);
         // wall of xrun counts into one actionable number.
         const sent = message.sentFrames || 0;
         const previous = DebugManager._lastWorkerSample;
-        if (!previous) {
+        // The sent-frame counter restarts at zero after a bridge reconnect.
+        // Re-baseline there, otherwise the negative delta reads as a 0 %
+        // renderer and logs a false [RENDER STARVED].
+        if (!previous || sent < previous.sentFrames) {
             DebugManager._lastWorkerSample = { at: now, sentFrames: sent };
         } else {
             const dt = (now - previous.at) / 1000;

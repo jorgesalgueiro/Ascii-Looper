@@ -4999,15 +4999,21 @@ class UIManager {
     static updateStatus() {
         const activeCount = LoopManager.getActiveCount();
         
-        document.getElementById('activeCount').textContent = `${activeCount}/${MAX_LOOPS}`;
+        // These nodes live in the transport bar; headless runs and alternative
+        // layouts (and the moment a loop is deleted mid-record) must not throw
+        // out of a status repaint.
+        const activeCountEl = document.getElementById('activeCount');
+        if (activeCountEl) activeCountEl.textContent = `${activeCount}/${MAX_LOOPS}`;
         
         const recStatusEl = document.getElementById('recStatus');
-        if (state.isRecording) {
-            recStatusEl.textContent = `YES (Loop ${state.recordingLoopId + 1})`;
-            recStatusEl.style.color = '#f00';
-        } else {
-            recStatusEl.textContent = 'NO';
-            recStatusEl.style.color = '#464';
+        if (recStatusEl) {
+            if (state.isRecording) {
+                recStatusEl.textContent = `YES (Loop ${state.recordingLoopId + 1})`;
+                recStatusEl.style.color = '#f00';
+            } else {
+                recStatusEl.textContent = 'NO';
+                recStatusEl.style.color = '#464';
+            }
         }
 
         // Update Global Visuals (Frames & Master Header)
@@ -5017,7 +5023,8 @@ class UIManager {
 
         let activeRecState = null;
         if (state.isRecording && state.recordingLoopId !== -1) {
-            activeRecState = state.loops[state.recordingLoopId].state;
+            const recLoop = state.loops[state.recordingLoopId];
+            activeRecState = recLoop ? recLoop.state : null;
         }
         if (state.masterRecording || activeRecState === 'recording' || activeRecState === 'armed') {
             body.classList.add('is-recording');

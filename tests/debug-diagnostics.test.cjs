@@ -16,7 +16,7 @@ function load(extra = {}) {
         performance: { now: () => clock },
         localStorage: { getItem: () => '0', setItem: noop },
         state: {
-            VERSION: '0.76.19',
+            VERSION: '0.76.20',
             audioContext: null,
             loops: [],
             inputs: [],
@@ -342,4 +342,29 @@ test('a renderer producing below real time is reported as the cause of ring star
     const text = logText(context);
     assert.match(text, /\[RENDER STARVED\] audio graph produced 42% of real time \(20000 \/ 48000 frames\/s\)/);
     assert.match(context.DebugManager._workerStatsLine(native._workerStats), /render=42%/);
+});
+
+test('a bridge reconnect that resets sentFrames does not log a false render stall', () => {
+    const native = nativeAudio();
+    const { context, emit, clock } = load({ NativeAudio: native });
+    context.state.audioContext = { state: 'running', sampleRate: 48000, currentTime: 10, addEventListener: noop };
+    context.DebugManager.enable();
+
+    emit('native-worker-stats', { ...native._workerStats, sentFrames: 0 });
+    clock.advance(1000);
+    emit('native-worker-stats', { ...native._workerStats, sentFrames: 48000 });
+    assert.equal(Math.round(context.DebugManager._renderPct), 100);
+
+    // The worker restarted and began counting from zero again.
+    clock.advance(1000);
+    emit('native-worker-stats', { ...native._workerStats, sentFrames: 2400 });
+    assert.equal(Math.round(context.DebugManager._renderPct), 100,
+        'the reset is a new baseline, not a 0 % render rate');
+    assert.doesNotMatch(logText(context), /RENDER STARVED/);
+
+    // The next sample measures from the new baseline.
+    clock.advance(1000);
+    emit('native-worker-stats', { ...native._workerStats, sentFrames: 2400 + 48000 });
+    assert.equal(Math.round(context.DebugManager._renderPct), 100);
+    assert.doesNotMatch(logText(context), /RENDER STARVED/);
 });

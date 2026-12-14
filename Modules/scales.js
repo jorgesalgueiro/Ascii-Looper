@@ -107,6 +107,18 @@ class SyncManager {
     static _realignTimer = null;
 
     /**
+     * Parse a numeric input and hold it inside a sane range. Returns
+     * `fallback` for blank, unparsable or non-finite values so a cleared field
+     * never poisons the timing state with NaN.
+     */
+    static _clampInt(value, min, max, fallback) {
+        if (typeof value === 'string' && value.trim() === '') return fallback;
+        const parsed = Math.round(Number(value));
+        if (!Number.isFinite(parsed)) return fallback;
+        return Math.max(min, Math.min(max, parsed));
+    }
+
+    /**
      * Restart every playing loop at the next shared grid boundary. Used when
      * the grid itself changes (bars, time signature, sync enabled) and the
      * existing phase relationship is no longer valid. BPM-only changes are
@@ -178,13 +190,19 @@ class SyncManager {
         if (dynPanel) dynPanel.style.display = (state.syncMode === 'dynamic') ? '' : 'none';
 
         if (bpmInput) state.bpm = Math.max(10, Math.min(999, parseFloat(bpmInput.value) || 120));
-        if (timeSigNum) state.timeSig.num = parseInt(timeSigNum.value) || 4;
-        if (timeSigDen) state.timeSig.den = parseInt(timeSigDen.value) || 4;
-        if (barsInput) state.bars = parseInt(barsInput.value) || 2;
+        // A number input accepts negatives and arbitrarily large values. The
+        // tracker already refuses such files, but the live controls did not:
+        // a negative numerator or bar count produced a negative loopLength,
+        // which breaks phase, recording length and the quantized record plan.
+        if (timeSigNum) state.timeSig.num = this._clampInt(timeSigNum.value, 1, 32, 4);
+        if (timeSigDen) state.timeSig.den = this._clampInt(timeSigDen.value, 1, 32, 4);
+        if (barsInput) state.bars = this._clampInt(barsInput.value, 1, 64, 2);
         if (autoPlayCheckbox) state.autoPlayAfterRecord = autoPlayCheckbox.checked;
         if (autoRecNextCheckbox) state.autoRecordNext = autoRecNextCheckbox.checked;
         if (latInput) {
-            state.inputLatencyMs = parseInt(latInput.value);
+            // A cleared field used to store NaN, which printed "NaNms" and was
+            // written into saved projects.
+            state.inputLatencyMs = this._clampInt(latInput.value, -200, 500, 0);
             const disp = document.getElementById('manualLatencyDisplay');
             if(disp) disp.textContent = state.inputLatencyMs + 'ms';
         }
@@ -427,7 +445,15 @@ class SyncManager {
      * Gets the expected loop length based on current settings.
      */
     static getLoopLength() {
-        return state.loopLength;
+        const length = state.loopLength;
+        if (Number.isFinite(length) && length > 0) return length;
+        // Legacy or corrupt project state: derive a valid grid from the tempo
+        // instead of letting NaN/negative values reach scheduling and recording
+        // (where they become buffer lengths and throw or silently misalign).
+        const bpm = Number.isFinite(state.bpm) && state.bpm > 0 ? state.bpm : 120;
+        const num = this._clampInt(state.timeSig && state.timeSig.num, 1, 32, 4);
+        const bars = this._clampInt(state.bars, 1, 64, 2);
+        return (num * bars * 60) / bpm;
     }
 
     /**

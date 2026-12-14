@@ -57,6 +57,18 @@ class ProjectManager {
         return `${this._safePart(projectName, 'project')}_${kind}_${id}_${this._safePart(name, kind)}.wav`;
     }
 
+    /**
+     * Parse a value from a project file into a sane integer range. Projects can
+     * be hand-edited or written by older builds, and a negative/NaN tempo grid
+     * propagates into loop length, recording plans and scheduling.
+     */
+    static _clampInt(value, min, max, fallback) {
+        if (typeof value === 'string' && value.trim() === '') return fallback;
+        const parsed = Math.round(Number(value));
+        if (!Number.isFinite(parsed)) return fallback;
+        return Math.max(min, Math.min(max, parsed));
+    }
+
     static _setStatus(text) {
         const element = document.getElementById('projectStatus');
         if (element) element.textContent = text || '';
@@ -755,19 +767,24 @@ class ProjectManager {
             if (nameInput) nameInput.value = data.projectName || '';
 			
 			// Update UI Inputs *before* calling updateSettings so we don't overwrite state with defaults
-            if(document.getElementById('bpmInput')) document.getElementById('bpmInput').value = data.bpm || 120;
-            if(document.getElementById('timeSigNum')) document.getElementById('timeSigNum').value = (data.timeSig ? data.timeSig.num : 4);
-            if(document.getElementById('timeSigDen')) document.getElementById('timeSigDen').value = (data.timeSig ? data.timeSig.den : 4);
-            if(document.getElementById('numBars')) document.getElementById('numBars').value = data.bars || 2;
+            const loadedSig = (data.timeSig && typeof data.timeSig === 'object') ? data.timeSig : {};
+            const safeNum = ProjectManager._clampInt(loadedSig.num, 1, 32, 4);
+            const safeDen = ProjectManager._clampInt(loadedSig.den, 1, 32, 4);
+            const safeBpm = ProjectManager._clampInt(data.bpm, 10, 999, 120);
+            const safeBars = ProjectManager._clampInt(data.bars, 1, 64, 2);
+            if(document.getElementById('bpmInput')) document.getElementById('bpmInput').value = safeBpm;
+            if(document.getElementById('timeSigNum')) document.getElementById('timeSigNum').value = safeNum;
+            if(document.getElementById('timeSigDen')) document.getElementById('timeSigDen').value = safeDen;
+            if(document.getElementById('numBars')) document.getElementById('numBars').value = safeBars;
 
             state.fxMixTime = data.fxMixTime || '2s';
             if (document.getElementById('fxMixTimeSel')) document.getElementById('fxMixTimeSel').value = state.fxMixTime;
             EffectManager.updateFxMixTimeUI();
 
             // Sync Settings
-            state.bpm = data.bpm || 120;
-            state.timeSig = data.timeSig || { num: 4, den: 4 };
-            state.bars = data.bars || 2;
+            state.bpm = safeBpm;
+            state.timeSig = { num: safeNum, den: safeDen };
+            state.bars = safeBars;
             // Sync mode migration: new projects save syncMode; old ones only have syncEnabled
             if (data.syncMode) {
                 state.syncMode = data.syncMode;
@@ -812,7 +829,7 @@ class ProjectManager {
             if(document.getElementById('countInAudio')) document.getElementById('countInAudio').checked = state.countIn.audio;
             
             // Restore Latency
-            state.inputLatencyMs = parseInt(data.inputLatencyMs) || 0;
+            state.inputLatencyMs = ProjectManager._clampInt(data.inputLatencyMs, -200, 500, 0);
             const latSlider = document.getElementById('latencyCorrection');
             if (latSlider) latSlider.value = state.inputLatencyMs;
 
