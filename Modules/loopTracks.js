@@ -824,6 +824,7 @@ class AudioGraph {
         this.retiredSources = new Set();
         this._sharedEffect = null;
         this._sharedEffectSpec = null;
+        this._chainWorklets = [];
     }
 
     /**
@@ -1019,51 +1020,220 @@ class AudioGraph {
         this.nodes.effects = {};
         const sharedSpec = this._getSharedEffectSpec();
         this._sharedEffectSpec = sharedSpec;
-        
-        // Process each effect in signal chain order
+        this._chainWorklets = [];
+
+        // Effects in signal-chain order, only the enabled ones.
         const chain = this.loop.signalChain || "QCATFODBVKZG";
+        const enabled = [];
         for (const effectChar of chain) {
             const effectName = this._getEffectByChar(effectChar);
-            if (effectName && this.loop.effects[effectName]) {
-                // The last enabled shareable effect is built on the shared bus
-                // after volume/pan instead of as a private node in this chain.
-                if (sharedSpec && sharedSpec.effectName === effectName) {
-                    continue;
-                }
-                let effectNodes;
-                
-                // Attempt Reuse
-                if (reuseCache && reuseCache[effectName]) {
-                    // Reuse existing nodes to preserve state (Delay buffer, Reverb tail)
-                    const cached = reuseCache[effectName];
-                    // Re-thread audio through the entry/exit the factory recorded, and
-                    // re-feed the dry gain: it splits from the chain input, which the
-                    // rebuild disconnected.
-                    const entry = cached.chainEntry;
-                    if (entry) currentNode.connect(entry);
-                    if (cached.chainDry) currentNode.connect(cached.chainDry);
+            if (effectName && this.loop.effects[effectName]) enabled.push(effectName);
+        }
 
-                    effectNodes = { output: cached.chainExit, nodes: cached };
-                    // Remove from reuseCache so it doesn't get destroyed later
-                    delete reuseCache[effectName];
-                } else {
-                    effectNodes = this._createEffectNode(effectName, currentNode);
+        // A consolidated worklet cannot be threaded back up like a native
+        // effect: it has no chainEntry/chainExit. Drop it from the reuse cache
+        // so the rebuild builds fresh stages, and destroy it once the new
+        // chain is wired (its port would otherwise never be closed).
+        const staleChainEntries = [];
+        if (reuseCache) {
+            for (const key of Object.keys(reuseCache)) {
+                const cached = reuseCache[key];
+                if (Array.isArray(cached) && cached[0] && cached[0]._chainStageIndex) {
+                    staleChainEntries.push(cached);
+                    delete reuseCache[key];
                 }
-
-                if (!effectNodes || !effectNodes.output) {
-                    continue;
-                }
-                
-                if (effectName === fadeInEffectName && mixTimeMs > 20) {
-                    EffectManager.applyMixInFade(effectNodes.nodes, effectName, mixTimeMs, this.loop.params);
-                }
-                
-                currentNode = effectNodes.output; // The last node of the effect
-                this.nodes.effects[effectName] = effectNodes.nodes; // Store for cleanup/update
             }
         }
-        
+
+        for (let index = 0; index < enabled.length;) {
+            const effectName = enabled[index];
+            // The last enabled shareable effect is built on the shared bus
+            // after volume/pan instead of as a private node in this chain.
+            if (sharedSpec && sharedSpec.effectName === effectName) { index++; continue; }
+
+            const cached = reuseCache && reuseCache[effectName];
+            if (!cached && effectName !== fadeInEffectName && this._isConsolidatable(effectName)) {
+                // Group a run of adjacent consolidatable effects into one
+                // worklet: one process() call per block instead of a native
+                // node cluster per effect.
+                let end = index + 1;
+                while (end < enabled.length) {
+                    const next = enabled[end];
+                    if (!this._isConsolidatable(next)) break;
+                    if (reuseCache && reuseCache[next]) break;
+                    if (sharedSpec && sharedSpec.effectName === next) break;
+                    if (next === fadeInEffectName) break;
+                    end++;
+                }
+                if (end - index >= 2) {
+                    const node = this._createChainWorklet(currentNode, enabled.slice(index, end));
+                    if (node) { currentNode = node; index = end; continue; }
+                }
+            }
+
+            let effectNodes;
+
+            // Attempt Reuse
+            if (cached) {
+                // Reuse existing nodes to preserve state (Delay buffer, Reverb tail)
+                const entry = cached.chainEntry;
+                // Re-thread audio through the entry/exit the factory recorded, and
+                // re-feed the dry gain: it splits from the chain input, which the
+                // rebuild disconnected.
+                if (entry) currentNode.connect(entry);
+                if (cached.chainDry) currentNode.connect(cached.chainDry);
+
+                effectNodes = { output: cached.chainExit, nodes: cached };
+                // Remove from reuseCache so it doesn't get destroyed later
+                delete reuseCache[effectName];
+            } else {
+                effectNodes = this._createEffectNode(effectName, currentNode);
+            }
+
+            if (!effectNodes || !effectNodes.output) {
+                index++;
+                continue;
+            }
+
+            if (effectName === fadeInEffectName && mixTimeMs > 20) {
+                EffectManager.applyMixInFade(effectNodes.nodes, effectName, mixTimeMs, this.loop.params);
+            }
+
+            currentNode = effectNodes.output; // The last node of the effect
+            this.nodes.effects[effectName] = effectNodes.nodes; // Store for cleanup/update
+            index++;
+        }
+
+        if (staleChainEntries.length > 0) {
+            const staleNodes = [];
+            for (const entry of staleChainEntries) for (const n of entry) if (staleNodes.indexOf(n) === -1) staleNodes.push(n);
+            this.destroyEffects({ stale: staleNodes });
+        }
+
         return currentNode;
+    }
+
+    static _canUseChainWorklet() {
+        if (typeof AudioWorkletNode === 'undefined') return false;
+        if (typeof state === 'undefined' || !state || !state.audioContext) return false;
+        if (state.consolidatedEffectChains === false) return false;
+        return !!state.audioContext.audioWorklet;
+    }
+
+    // Only effects whose whole native cluster can run inside the chain worklet
+    // are eligible. The delay keeps its native stage while its auto-pan LFO is
+    // armed, because that LFO lives outside the wet path.
+    _isConsolidatable(effectName) {
+        if (!AudioGraph._canUseChainWorklet()) return false;
+        if (effectName === 'delay') {
+            const p = (this.loop.params && this.loop.params.delay) ||
+                ((typeof effects !== 'undefined' && effects) ? effects.delay : null) || {};
+            const speed = Number(p.panSpeed);
+            return !(Number.isFinite(speed) && speed > 0);
+        }
+        return effectName === 'distortion' || effectName === 'fuzz' || effectName === 'overdrive';
+    }
+
+    _chainStageSpec(effectName) {
+        const params = (this.loop.params && this.loop.params[effectName]) ||
+            ((typeof effects !== 'undefined' && effects) ? effects[effectName] : null) || {};
+        if (effectName === 'distortion') {
+            return {
+                type: 'drive',
+                preGain: 1,
+                tone: params.tone ?? 5000,
+                volume: params.volume ?? 0.8,
+                mix: params.mix ?? 1.0,
+                table: AudioGraph.makeDistortionCurve(params.amount ?? 40, params.shape ?? 0.5),
+            };
+        }
+        if (effectName === 'fuzz') {
+            return {
+                type: 'drive',
+                preGain: params.gain ?? 45,
+                tone: params.tone ?? 3000,
+                volume: params.volume ?? 0.5,
+                mix: params.mix ?? 1.0,
+                table: AudioGraph.makeFuzzCurve(params.bias ?? 0),
+            };
+        }
+        if (effectName === 'overdrive') {
+            return {
+                type: 'drive',
+                preGain: 1,
+                tone: params.tone ?? 6000,
+                volume: params.volume ?? 0.9,
+                mix: params.mix ?? 1.0,
+                table: AudioGraph.makeOverdriveCurve(params.drive ?? 8),
+            };
+        }
+        if (effectName === 'delay') {
+            let time = params.time ?? 0.375;
+            if (params.sync) time *= 60.0 / (state.bpm || 120);
+            return {
+                type: 'delay',
+                time: Math.max(0, Math.min(16, time)),
+                feedback: (params.repetitions ?? 4) / 11.1,
+                damp: params.damp ?? 3000,
+                mix: params.mix ?? 0.4,
+            };
+        }
+        return null;
+    }
+
+    _createChainWorklet(inputNode, effectNames, target = null) {
+        const stages = [];
+        const names = [];
+        for (const name of effectNames) {
+            const spec = this._chainStageSpec(name);
+            if (spec) { stages.push(spec); names.push(name); }
+        }
+        if (stages.length < 2 || !state.audioContext) return null;
+        let node;
+        try {
+            node = new AudioWorkletNode(state.audioContext, 'chain-processor', {
+                numberOfInputs: 1,
+                numberOfOutputs: 1,
+                // No outputChannelCount: per the Web Audio spec the node then
+                // follows its input's channel count, so a mono chain stays
+                // mono (a panner upmixes later, exactly like the native path).
+                processorOptions: { stages },
+            });
+        } catch (e) {
+            console.error('Chain worklet creation failed:', e);
+            return null;
+        }
+        inputNode.connect(node);
+        const records = (target && target.records) || this._chainWorklets;
+        const nodeMap = (target && target.nodeMap) || this.nodes.effects;
+        const record = { node, stages: [] };
+        // Every effect in the run maps to the same node so UI/update paths can
+        // find it; destroyEffects de-duplicates the shared reference.
+        node._chainStageIndex = {};
+        names.forEach((name, stageIndex) => {
+            record.stages.push({ effectName: name, index: stageIndex, type: stages[stageIndex].type });
+            node._chainStageIndex[name] = stageIndex;
+            nodeMap[name] = [node];
+        });
+        records.push(record);
+        return node;
+    }
+
+    static findChainStage(records, effectName) {
+        const list = records || [];
+        for (let r = 0; r < list.length; r++) {
+            const stages = list[r].stages;
+            for (let s = 0; s < stages.length; s++) {
+                if (stages[s].effectName === effectName) {
+                    return { node: list[r].node, index: stages[s].index, type: stages[s].type };
+                }
+            }
+        }
+        return null;
+    }
+
+    _getChainStage(effectName) {
+        return AudioGraph.findChainStage(this._chainWorklets, effectName);
     }
 
     static _canShareEffects() {
@@ -1924,9 +2094,13 @@ class AudioGraph {
 
     destroyEffects(nodeMap) {
         if (!nodeMap) return;
+        // One consolidated worklet can appear under several effect names.
+        const seen = new Set();
         Object.values(nodeMap).forEach(group => {
             if (Array.isArray(group)) {
                 group.forEach(node => {
+                    if (!node || seen.has(node)) return;
+                    seen.add(node);
                     try { node.disconnect(); } catch(e){}
 
                     if (node instanceof OscillatorNode || node instanceof AudioBufferSourceNode) { 
@@ -1934,7 +2108,7 @@ class AudioGraph {
                     }
                     // --- Handle Worklet Cleanup ---
                     if (node instanceof AudioWorkletNode) {
-                        node.port.close();
+                        try { node.port.close(); } catch(e){}
                     }
                     if (node instanceof ScriptProcessorNode) { // Keep for old effects
                         node.onaudioprocess = null;
@@ -1947,6 +2121,7 @@ class AudioGraph {
     cleanupEffects() {
         this.destroyEffects(this.nodes.effects);
         this.nodes.effects = {};
+        this._chainWorklets = [];
     }
 
     /**

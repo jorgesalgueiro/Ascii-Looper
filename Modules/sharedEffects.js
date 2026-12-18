@@ -170,6 +170,10 @@ class SharedEffectBus {
 
     static release(handle) {
         if (!handle) return;
+        // A handle must only release its reference once: releasing it twice
+        // would decrement whichever bus now owns the same key.
+        if (handle.released) return;
+        handle.released = true;
         const entry = handle.entry || this.buses.get(handle.key);
         if (!entry) return;
         handle.entry = null;

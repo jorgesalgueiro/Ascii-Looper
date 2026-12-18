@@ -6,7 +6,7 @@
 // MODULE 1: CONSTANTS & GLOBALS
 // =============================================
 
-const VERSION = "v0.76.22"; // Version aligned with blueprint
+const VERSION = "v0.76.23"; // Version aligned with blueprint
 let MAX_LOOPS = 10;
 const SAMPLER_HOTKEYS = ['a', 's', 'd', 'f', 'g', 'h', 'j', 'k', 'l', 'ç']; // Specific to Sampler Tracks
 const AUDIO_FORMATS= {
@@ -24,6 +24,10 @@ const state = {
     // Shared preset-keyed effect buses for linear effects (reverb,
     // machineReverb, delay). Per-track mix/pan/volume stay independent.
     sharedEffectBuses: true,
+
+    // Consolidate runs of per-voice effects into a single AudioWorklet
+    // ('chain-processor') instead of one native node cluster per effect.
+    consolidatedEffectChains: true,
 
     // --- Master Bus FX ---
     masterEQ: null,
@@ -743,6 +747,15 @@ class App {
             if (state.audioContext) {
                 await AudioEngine.resume();
             }
+            // Browser fallback for the adaptive budget: the render monitor
+            // reports missed deadlines, which RenderBudget treats as pressure.
+            // The native build already feeds real load and underrun stats, so
+            // skip the extra node there.
+            if (window.RenderBudget && typeof RenderBudget.attachMonitor === 'function' &&
+                !(window.NativeAudio && NativeAudio.active)) {
+                RenderBudget.attachMonitor(state.audioContext,
+                    state.masterSoftClip || state.masterGain || state.masterMixer);
+            }
             
             LoopManager.initialize();
             // InputManager must init first to setup Master Bus
@@ -753,6 +766,23 @@ class App {
             TrackerManager.init();
             DroneSynth.init();
             SamplerManager.init();
+
+            // Adaptive budget: under sustained render pressure (native load or
+            // underrun bursts) the drone voice caps step down; full quality
+            // returns once the load stays low. See Modules/renderBudget.js.
+            if (window.RenderBudget) {
+                RenderBudget.reset();
+                RenderBudget.onLevelChange = (level, scale) => {
+                    if (window.DroneSynth && typeof DroneSynth.setQualityScale === 'function') {
+                        DroneSynth.setQualityScale(scale);
+                    }
+                };
+                // A fresh context starts at full quality, not at the scale a
+                // previous overloaded session left behind.
+                if (window.DroneSynth && typeof DroneSynth.setQualityScale === 'function') {
+                    DroneSynth.setQualityScale(1);
+                }
+            }
 
             MasterMixManager.init();
 
@@ -954,6 +984,9 @@ class App {
             // Drop every node that belonged to the closed context. The module
             // init functions rebuild them on the next START.
             state.audioContext = null;
+            if (window.RenderBudget && typeof RenderBudget.detachMonitor === 'function') {
+                RenderBudget.detachMonitor();
+            }
             if (typeof SharedEffectBus !== 'undefined' && typeof SharedEffectBus.reset === 'function') {
                 SharedEffectBus.reset();
                 SharedEffectBus.setSuspended(false);

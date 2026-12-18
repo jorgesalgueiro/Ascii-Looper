@@ -1335,6 +1335,30 @@ Bugs and inefficiencies that amplified the problem, now fixed:
    sample rate, never by per-track mix/volume, so tracks with identical presets
    share one processor while their faders, pans and sends stay independent.
 
+Per-voice chains also collapse into one `chain-processor` worklet
+(`Modules/chainProcessor.js`). A run of adjacent drive (distortion, fuzz,
+overdrive) and delay effects is rendered in a single `process()` call, with
+knob moves sent over the port instead of AudioParam automation across many
+native nodes. Effects that already are one worklet (EQ, arp delay, dusk,
+harmony, gristleizer) are left alone, and a delay keeps its native stage while
+its auto-pan LFO is armed. The drive tone and delay damping stages use the same
+12 dB/oct biquad response as the native BiquadFilterNode they replace, and
+drive shaping is 2x oversampled through a polyphase windowed-sinc pair (the
+native shaper uses 4x). The worklet follows its input's channel count, so a
+mono chain stays mono until a panner upmixes it, exactly like the native path.
+Stems and wet exports still see a complete chain because consolidation never
+crosses a track boundary.
+
+The final lever is an adaptive budget (`Modules/renderBudget.js`). When render
+load stays above 90 % for two seconds - or underruns arrive in bursts, which a
+64-78 % load reading can hide - it steps the drone voice budget down (per-synth
+cap and a global cap of 64 voices, halved then quartered). It waits 8 s between
+steps and restores full quality in one step only after the load has stayed
+below 72 % for five seconds, so it never flaps on a single spike. In the native
+build the reading comes from the sink's produced-frames rate and the engine's
+underrun counter; in the browser a lightweight `render-monitor-processor`
+reports missed deadlines on the master tap instead.
+
 Practical guidance: at a 64-frame ASIO block the graph needs headroom. Reduce
 per-drone effects first (convolution reverb is the most expensive), then drone
 polyphony, then raise the block to 128 if the status bar stays below 97 %.

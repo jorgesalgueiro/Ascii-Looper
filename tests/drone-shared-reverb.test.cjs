@@ -50,7 +50,7 @@ function createHarness() {
 
     const helperGraph = {
         loop: { params: {} },
-        _getEffectByChar: (char) => ({ Q: 'eq', B: 'reverb', V: 'machineReverb', D: 'delay', T: 'distortion' }[char] || null),
+        _getEffectByChar: (char) => ({ Q: 'eq', B: 'reverb', V: 'machineReverb', D: 'delay', T: 'distortion', F: 'fuzz', O: 'overdrive' }[char] || null),
         _createReverb(input) {
             const convolver = gain();
             const dry = gain();
@@ -73,6 +73,22 @@ function createHarness() {
             const output = gain();
             input.connect(output);
             return { output, nodes: [output] };
+        },
+        _isConsolidatable(name) {
+            return ['distortion', 'fuzz', 'overdrive', 'delay'].indexOf(name) !== -1;
+        },
+        _createChainWorklet(input, names, target) {
+            const node = gain();
+            input.connect(node);
+            node._chainStageIndex = {};
+            const record = { node, stages: [] };
+            names.forEach((name, index) => {
+                node._chainStageIndex[name] = index;
+                record.stages.push({ effectName: name, index, type: 'drive' });
+                target.nodeMap[name] = [node];
+            });
+            target.records.push(record);
+            return node;
         },
         detachEffects() {},
         destroyEffects(nodeMap) {
@@ -265,4 +281,109 @@ test('nonlinear drone effects stay private even when last', () => {
     drone.rebuildFxChain(0);
     assert.equal(drone._getSharedEffect(synth), null);
     assert.ok(synth.fxChain.nodes.distortion, 'distortion remains a private chain node');
+});
+
+test('drones consolidate a run of per-voice effects into one chain worklet', () => {
+    const { drone, addSynth } = createHarness();
+    const synth = addSynth(0);
+    synth.signalChain = 'TF';
+    synth.fxState.reverb = false;
+    synth.fxState.distortion = true;
+    synth.fxState.fuzz = true;
+    synth.fxParams.distortion = { amount: 30, shape: 0.5, tone: 4000, volume: 0.8, mix: 1 };
+    synth.fxParams.fuzz = { gain: 20, bias: 0, tone: 3000, volume: 0.5, mix: 1 };
+
+    drone.rebuildFxChain(0);
+
+    assert.equal(synth._chainWorklets.length, 1, 'one worklet for the run');
+    assert.equal(synth._chainWorklets[0].stages.length, 2);
+    assert.equal(synth.fxChain.nodes.distortion[0], synth.fxChain.nodes.fuzz[0],
+        'both effects map to the same node');
+});
+
+test('a single drone effect keeps its native node cluster', () => {
+    const { drone, addSynth } = createHarness();
+    const synth = addSynth(0);
+    synth.signalChain = 'T';
+    synth.fxState.reverb = false;
+    synth.fxState.distortion = true;
+    synth.fxParams.distortion = { amount: 30, shape: 0.5, tone: 4000, volume: 0.8, mix: 1 };
+
+    drone.rebuildFxChain(0);
+
+    assert.equal(synth._chainWorklets.length, 0);
+});
+
+test('the quality scale lowers the per-synth and total voice budgets', () => {
+    const { drone } = createHarness();
+    try {
+        drone.qualityScale = 1;
+        assert.equal(drone._voiceCap(), 16);
+        assert.equal(drone._totalVoiceBudget(), 64);
+        drone.setQualityScale(0.5);
+        assert.equal(drone._voiceCap(), 8);
+        assert.equal(drone._totalVoiceBudget(), 32);
+        drone.setQualityScale(0.25);
+        assert.equal(drone._voiceCap(), 4);
+        drone.setQualityScale(1);
+        assert.equal(drone._voiceCap(), 16);
+    } finally {
+        drone.qualityScale = 1;
+    }
+});
+
+test('the total voice budget steals from the busiest drone first', () => {
+    const { drone, addSynth } = createHarness();
+    const originalBudget = drone.MAX_TOTAL_VOICES;
+    const stolen = [];
+    try {
+        drone.MAX_TOTAL_VOICES = 4;
+        drone.qualityScale = 1;
+        const a = addSynth(0);
+        const b = addSynth(1);
+        a.voices = { v1: {}, v2: {}, v3: {} };
+        b.voices = { v4: {} };
+        drone.noteOff = (id, voiceId) => stolen.push([id, voiceId]);
+
+        drone._enforceTotalVoices(1);
+
+        assert.equal(drone._voiceCount(), 3, 'one voice stolen to make room');
+        assert.equal(stolen.length, 1);
+        assert.equal(stolen[0][0], 0, 'the busiest drone gives up the voice');
+    } finally {
+        drone.MAX_TOTAL_VOICES = originalBudget;
+        drone.qualityScale = 1;
+        delete drone.noteOff;
+    }
+});
+
+test('a fading-in drone effect is not consolidated', () => {
+    const { drone, addSynth } = createHarness();
+    const synth = addSynth(0);
+    synth.signalChain = 'TF';
+    synth.fxState.reverb = false;
+    synth.fxState.distortion = true;
+    synth.fxState.fuzz = true;
+    synth.fxParams.distortion = { amount: 30, shape: 0.5, tone: 4000, volume: 0.8, mix: 1 };
+    synth.fxParams.fuzz = { gain: 20, bias: 0, tone: 3000, volume: 0.5, mix: 1 };
+
+    drone.rebuildFxChain(0, 'distortion', 30);
+
+    assert.equal(synth._chainWorklets.length, 0, 'the run keeps native nodes while fading in');
+});
+
+test('lowering the quality scale trims a single overfull drone too', () => {
+    const { drone, addSynth } = createHarness();
+    try {
+        drone.qualityScale = 1;
+        drone.noteOff = () => {};
+        const synth = addSynth(0);
+        synth.voices = {};
+        for (let i = 0; i < 16; i++) synth.voices['v' + i] = {};
+        drone.setQualityScale(0.5);
+        assert.equal(Object.keys(synth.voices).length, 8, 'per-synth cap applied immediately');
+    } finally {
+        drone.qualityScale = 1;
+        delete drone.noteOff;
+    }
 });

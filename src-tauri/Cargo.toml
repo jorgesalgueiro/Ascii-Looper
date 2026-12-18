@@ -1,6 +1,6 @@
 [package]
 name = "ascii-looper-native"
-version = "0.76.22"
+version = "0.76.23"
 description = "Native ASIO / PipeWire / JACK / ALSA sink and source for ASCII Looper"
 authors = ["ASCII Looper contributors"]
 edition = "2021"

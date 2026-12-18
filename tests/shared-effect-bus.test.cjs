@@ -314,3 +314,29 @@ test('state.sharedEffectBuses=false opts out of loop sharing', () => {
     assert.equal(graph._sharedEffect, null);
     assert.ok(graph.nodes.effects.delay);
 });
+
+test('a shared-bus handle only releases its reference once', () => {
+    const h = createHarness();
+    const make = () => h.SharedEffectBus.acquire({
+        effectName: 'reverb',
+        params: { room: 'studio' },
+        context: h.ctx,
+        create: (input) => {
+            const output = h.ctx.createGain();
+            input.connect(output);
+            return { output, nodes: [output], dry: h.ctx.createGain(), wet: h.ctx.createGain() };
+        },
+        connect: (output) => output.connect(h.masterMixer),
+    });
+    const a = make();
+    const b = make();
+    const entry = [...h.SharedEffectBus.buses.values()][0];
+    assert.equal(entry.refs, 2);
+    h.SharedEffectBus.release(a);
+    assert.equal(entry.refs, 1);
+    h.SharedEffectBus.release(a); // double release must not drop b's reference
+    assert.equal(entry.refs, 1);
+    assert.equal(h.SharedEffectBus.buses.size, 1);
+    h.SharedEffectBus.release(b);
+    assert.equal(h.SharedEffectBus.buses.size, 0);
+});

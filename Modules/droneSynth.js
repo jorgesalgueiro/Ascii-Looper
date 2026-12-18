@@ -24,6 +24,7 @@ class SynthInstance {
         this.fxInput = null;
         this.dryDestination = null;
         this.fxChain = { nodes: {}, end: null };
+        this._chainWorklets = [];
         // Analyser for clipping detection
         this.analyser = null;
         this.analyserData = null;
@@ -69,6 +70,11 @@ class DroneSynth {
     // oscillators, two filters and a noise loop, and the renderer falls below
     // real time. The oldest releasing voice is stolen first with a short fade.
     static MAX_VOICES_PER_SYNTH = 16;
+    // Global ceiling across every drone instance. Per-synth caps alone let ten
+    // drones stack 160 voices; this bounds the whole graph.
+    static MAX_TOTAL_VOICES = 64;
+    // 1 = full quality. Lowered by RenderBudget under sustained render load.
+    static qualityScale = 1;
     // Shared convolution-reverb bus. Reverb is by far the most expensive
     // per-drone effect (10-drone measurement: 66 % render with reverb vs 87 %
     // without). One convolver can process the summed input of every drone with
@@ -207,6 +213,7 @@ class DroneSynth {
                 synth.analyser = null;
                 synth.dryDestination = null;
                 synth.fxChain = { nodes: {}, end: null };
+                synth._chainWorklets = [];
                 // Stop all running voice sources before discarding them
                 Object.values(synth.voices).forEach(v => {
                     try { v.osc1.stop(); v.osc2.stop(); v.sub.stop(); v.uni.stop(); } catch(e){}
@@ -1060,6 +1067,11 @@ class DroneSynth {
         return synth._sharedReverb || synth._sharedMachineReverb || synth._sharedDelay || null;
     }
 
+    static _getChainStage(synth, effectName) {
+        if (typeof AudioGraph === 'undefined' || typeof AudioGraph.findChainStage !== 'function') return null;
+        return AudioGraph.findChainStage(synth && synth._chainWorklets, effectName);
+    }
+
     static _sharedKey(synth, effectName) {
         const p = (synth && synth.fxParams && synth.fxParams[effectName]) || {};
         const sampleRate = state.audioContext ? state.audioContext.sampleRate : 0;
@@ -1087,6 +1099,10 @@ class DroneSynth {
             return [
                 'delay',
                 sampleRate,
+                // A synced delay is retimed by BPM changes; include it so two
+                // tempos that happen to resolve to the same seconds cannot
+                // share a bus whose feedback/pan settings were built for one.
+                p.sync ? Math.round(bpm * 1000) : 0,
                 Math.round(t * 1e6),
                 round(p.repetitions ?? 4, 1000),
                 Math.round(num(p.damp, 3000)),
@@ -1280,6 +1296,9 @@ class DroneSynth {
         const oldEffects = synth.fxChain.nodes || {};
         if (this.helperGraph && typeof this.helperGraph.detachEffects === 'function') this.helperGraph.detachEffects(oldEffects);
         synth.fxChain.nodes = {};
+        // Consolidated worklets are rebuilt from scratch; their old nodes stay
+        // in oldEffects and are destroyed after the new chain is wired.
+        synth._chainWorklets = [];
 
         const enabled = [];
         for (const char of synth.signalChain) {
@@ -1303,11 +1322,38 @@ class DroneSynth {
 
         let lastNode = synth.fxInput;
         
-        for (let i = 0; i < limit; i++) {
+        for (let i = 0; i < limit;) {
             const fxName = enabled[i];
             const cached = oldEffects[fxName];
+            const isCached = Array.isArray(cached) && cached.chainExit;
+
+            // Same consolidation as loops: a run of per-voice effects becomes
+            // one worklet instead of a native node cluster per effect. An
+            // effect that is fading in keeps its native path so the mix-in
+            // ramp still applies.
+            if (!isCached && fxName !== fadeInEffectName &&
+                typeof this.helperGraph._isConsolidatable === 'function' &&
+                this.helperGraph._isConsolidatable(fxName)) {
+                let end = i + 1;
+                while (end < limit) {
+                    const next = enabled[end];
+                    if (!this.helperGraph._isConsolidatable(next)) break;
+                    const nextCached = oldEffects[next];
+                    if (Array.isArray(nextCached) && nextCached.chainExit) break;
+                    if (next === fadeInEffectName) break;
+                    end++;
+                }
+                if (end - i >= 2 && typeof this.helperGraph._createChainWorklet === 'function') {
+                    const node = this.helperGraph._createChainWorklet(lastNode, enabled.slice(i, end), {
+                        records: synth._chainWorklets,
+                        nodeMap: synth.fxChain.nodes,
+                    });
+                    if (node) { lastNode = node; i = end; continue; }
+                }
+            }
+
             let res;
-            if (Array.isArray(cached) && cached.chainExit) {
+            if (isCached) {
                 const entry = cached.chainEntry;
                 if (entry) lastNode.connect(entry);
                 if (cached.chainDry) lastNode.connect(cached.chainDry);
@@ -1322,6 +1368,7 @@ class DroneSynth {
             if (fxName === fadeInEffectName && mixTimeMs > 20) {
                 EffectManager.applyMixInFade(res.nodes, fxName, mixTimeMs, synth.fxParams);
             }
+            i++;
         }
 
         if (sharedName) {
@@ -1684,8 +1731,71 @@ class DroneSynth {
         } catch(e) {}
     }
 
+    static _voiceCap() {
+        return Math.max(1, Math.round(this.MAX_VOICES_PER_SYNTH * this.qualityScale));
+    }
+
+    static _totalVoiceBudget() {
+        return Math.max(1, Math.round(this.MAX_TOTAL_VOICES * this.qualityScale));
+    }
+
+    static _voiceCount() {
+        let count = 0;
+        for (const synth of this.instances || []) {
+            count += Object.keys((synth && synth.voices) || {}).length;
+        }
+        return count;
+    }
+
+    static setQualityScale(scale) {
+        const n = Number(scale);
+        this.qualityScale = (Number.isFinite(n) && n > 0) ? Math.min(1, n) : 1;
+        this._enforceTotalVoices(0);
+        // The global budget may still leave a single drone above its new
+        // per-synth cap, so trim each one too.
+        const cap = this._voiceCap();
+        for (const synth of this.instances || []) {
+            if (Object.keys((synth && synth.voices) || {}).length > cap) {
+                this._stealVoices(synth, 0);
+            }
+        }
+    }
+
+    // Keeps the summed voice count under the global budget by stealing from
+    // whichever drone holds the most voices, releasing/oldest first.
+    static _enforceTotalVoices(incoming = 0) {
+        const budget = this._totalVoiceBudget();
+        let total = this._voiceCount();
+        while (total + incoming > budget) {
+            let victim = null;
+            let victimIds = null;
+            for (const synth of this.instances || []) {
+                const ids = Object.keys((synth && synth.voices) || {});
+                if (!ids.length) continue;
+                if (!victimIds || ids.length > victimIds.length) {
+                    victim = synth;
+                    victimIds = ids;
+                }
+            }
+            if (!victim) break;
+            const candidates = victimIds
+                .map(id => ({ id, voice: victim.voices[id] }))
+                .sort((a, b) => {
+                    const ar = a.voice.releasing ? 0 : 1;
+                    const br = b.voice.releasing ? 0 : 1;
+                    if (ar !== br) return ar - br;
+                    return (a.voice.startedAt || 0) - (b.voice.startedAt || 0);
+                });
+            const chosen = candidates[0];
+            if (!chosen) break;
+            try { this.noteOff(victim.id, chosen.id, true); } catch (e) {}
+            delete victim.voices[chosen.id];
+            total -= 1;
+        }
+    }
+
     static _stealVoices(synth, incoming = 1) {
-        const cap = DroneSynth.MAX_VOICES_PER_SYNTH;
+        const cap = DroneSynth._voiceCap();
         if (!cap || !synth) return;
         const ids = Object.keys(synth.voices || {});
         let need = ids.length + incoming - cap;
@@ -1711,6 +1821,7 @@ class DroneSynth {
     static triggerVoice(synth, freq, duration, time, accent = 1.0) {
         const ctx = state.audioContext;
         if (!ctx || ctx.state !== 'running') return;
+        this._enforceTotalVoices(1);
         this._stealVoices(synth, 1);
         const v = this.getVoiceFromPool(ctx);
         v.startedAt = time;
@@ -2870,6 +2981,7 @@ class DroneSynth {
             }
             // Reset fxChain metadata so stale node references don't survive
             i.fxChain = { nodes: {}, end: null };
+            i._chainWorklets = [];
         });
 
         // Clear existing

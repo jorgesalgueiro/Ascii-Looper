@@ -2539,6 +2539,11 @@ class EffectManager {
 
     static getEffectCrossfadeTargets(nodes, effectName) {
         if (!nodes) return null;
+        // Consolidated chain worklet: the stage fades itself inside process().
+        if (nodes[0] && nodes[0]._chainStageIndex &&
+            Object.prototype.hasOwnProperty.call(nodes[0]._chainStageIndex, effectName)) {
+            return { type: 'chain', node: nodes[0], stage: nodes[0]._chainStageIndex[effectName] };
+        }
         switch(effectName) {
             case 'reverb': return nodes[1] && nodes[2] ? { type: 'drywet', dry: nodes[1].gain, wet: nodes[2].gain } : null;
             case 'machineReverb': return nodes[4] && nodes[5] ? { type: 'drywet', dry: nodes[4].gain, wet: nodes[5].gain } : null;
@@ -2633,6 +2638,7 @@ class EffectManager {
                         if (targets.type === 'drywet') { targets.dry.cancelScheduledValues(now); targets.wet.cancelScheduledValues(now); AudioEngine.scheduledFade(targets.dry, 1.0, now, mixTimeMs); AudioEngine.scheduledFade(targets.wet, 0.0, now, mixTimeMs); }
                         else if (targets.type === 'dusk') { targets.verb.cancelScheduledValues(now); targets.grain.cancelScheduledValues(now); AudioEngine.scheduledFade(targets.verb, 0.0, now, mixTimeMs); AudioEngine.scheduledFade(targets.grain, 0.0, now, mixTimeMs); }
                         else if (targets.type === 'param') { targets.param.cancelScheduledValues(now); AudioEngine.scheduledFade(targets.param, 0.0, now, mixTimeMs); }
+                        else if (targets.type === 'chain') { try { targets.node.port.postMessage({ type: 'fade', stage: targets.stage, ms: mixTimeMs }); } catch(e) {} }
                     } catch(e) {}
                     
                     effectsState[effectName] = false;
@@ -3282,6 +3288,8 @@ class EffectManager {
                 }
                 const mockLoop = { graph: {
                     nodes: { effects: synth.fxChain.nodes },
+                    _getChainStage: (name) => (typeof DroneSynth._getChainStage === 'function')
+                        ? DroneSynth._getChainStage(synth, name) : null,
                     // Drones have no AudioGraph either: borrow the builder that owns the
                     // helper updateLoopNode needs to splice a missing auto-pan stage.
                     _addAutoPanToWet: (wet, output, rate, depth, arr) =>
@@ -3360,8 +3368,72 @@ class EffectManager {
         params.sync = syncOn ? 1 : 0;
     }
 
+    /**
+     * Applies a knob move to a consolidated chain-worklet stage. The worklet
+     * owns the DSP state, so updates go over its port instead of reaching
+     * into native nodes; drive curves are regenerated here and copied in.
+     */
+    static updateChainStage(loop, stage, effectType, param, value, now) {
+        const node = stage && stage.node;
+        if (!node || !node.port) return;
+        const post = (msg) => { try { node.port.postMessage(msg); } catch (e) {} };
+        const paramMsg = (name, v) => post({ type: 'param', stage: stage.index, param: name, value: v });
+        const tableMsg = (table) => post({ type: 'table', stage: stage.index, table });
+
+        if (effectType === 'delay') {
+            const p = (loop.params && loop.params.delay) || effects.delay || {};
+            if (param === 'time' || param === 'sync' || p.sync) {
+                let t = p.time ?? effects.delay.time;
+                if (p.sync) t = (p.time ?? effects.delay.time) * (60.0 / (state.bpm || 120));
+                paramMsg('time', Math.max(0, Math.min(16, t)));
+            }
+            if (param === 'repetitions') paramMsg('feedback', value / 11.1);
+            else if (param === 'damp') paramMsg('damp', value);
+            else if (param === 'mix') paramMsg('mix', value);
+            else if (param === 'panSpeed' || param === 'panDepth') {
+                // The consolidated stage has no auto-pan LFO. Rebuild so the
+                // native panner stage exists for the armed rate (the rebuild
+                // sees panSpeed > 0 and keeps the delay native).
+                try { if (loop.graph && typeof loop.graph.rebuild === 'function') loop.graph.rebuild(effectType, 30); } catch (e) {}
+            }
+            return;
+        }
+        if (effectType === 'distortion') {
+            const p = (loop.params && loop.params.distortion) || {};
+            if (param === 'amount') tableMsg(AudioGraph.makeDistortionCurve(value, p.shape ?? 0.5));
+            else if (param === 'shape') tableMsg(AudioGraph.makeDistortionCurve(p.amount ?? 40, value));
+            else if (param === 'tone') paramMsg('tone', value);
+            else if (param === 'volume') paramMsg('volume', value);
+            else if (param === 'mix') paramMsg('mix', value);
+            return;
+        }
+        if (effectType === 'fuzz') {
+            if (param === 'gain') paramMsg('preGain', value);
+            else if (param === 'bias') tableMsg(AudioGraph.makeFuzzCurve(value));
+            else if (param === 'tone') paramMsg('tone', value);
+            else if (param === 'volume') paramMsg('volume', value);
+            else if (param === 'mix') paramMsg('mix', value);
+            return;
+        }
+        if (effectType === 'overdrive') {
+            if (param === 'drive') tableMsg(AudioGraph.makeOverdriveCurve(value));
+            else if (param === 'tone') paramMsg('tone', value);
+            else if (param === 'volume') paramMsg('volume', value);
+            else if (param === 'mix') paramMsg('mix', value);
+        }
+    }
+
     static updateLoopNode(loop, effectType, param, value, now) {
         if (!loop || !loop.graph || !loop.graph.nodes || !loop.graph.nodes.effects) return;
+
+        // Consolidated effects live inside a chain worklet: route the change to
+        // its stage instead of looking for native node arrays.
+        const chainStage = (typeof loop.graph._getChainStage === 'function')
+            ? loop.graph._getChainStage(effectType) : null;
+        if (chainStage) {
+            this.updateChainStage(loop, chainStage, effectType, param, value, now);
+            return;
+        }
         
         if (effectType === 'machineReverb') {
              // Smart update for filters/feedback to avoid glitchy rebuilds

@@ -286,7 +286,16 @@ class SyncManager {
         state.loops.forEach((loop, index) => {
             if (loop.graph && loop.graph.nodes.effects) updateTimeBasedFX(loop.graph.nodes.effects, loop.params);
             // A shared synced delay lives on a preset-keyed bus keyed by its
-            // resolved delay time, so a tempo change must re-acquire it.
+            // resolved delay time, so a tempo change must re-acquire it. A
+            // consolidated delay stage can simply be retimed over its port.
+            if (state.bpm !== oldBpm && loop.graph && loop.params && loop.params.delay && loop.params.delay.sync) {
+                const stage = typeof loop.graph._getChainStage === 'function'
+                    ? loop.graph._getChainStage('delay') : null;
+                if (stage && stage.node && stage.node.port) {
+                    const t = (loop.params.delay.time ?? 0.375) * (60.0 / state.bpm);
+                    try { stage.node.port.postMessage({ type: 'param', stage: stage.index, param: 'time', value: Math.max(0, Math.min(16, t)) }); } catch (e) {}
+                }
+            }
             if (state.bpm !== oldBpm && loop.graph && loop.graph._sharedEffect &&
                 loop.graph._sharedEffect.effectName === 'delay' &&
                 loop.params && loop.params.delay && loop.params.delay.sync &&
@@ -378,6 +387,15 @@ class SyncManager {
             DroneSynth.instances.forEach(d => {
                 if (state.bpm !== oldBpm || state.syncEnabled !== wasSynced) d.nextStepTime = 0;
                 if (d.fxChain && d.fxChain.nodes) updateTimeBasedFX(d.fxChain.nodes, d.fxParams);
+                // A consolidated synced delay is retimed over its port; a
+                // shared one is keyed by time and has to be rebuilt.
+                const chainStage = (typeof DroneSynth._getChainStage === 'function')
+                    ? DroneSynth._getChainStage(d, 'delay') : null;
+                if (state.bpm !== oldBpm && chainStage && chainStage.node &&
+                    d.fxParams && d.fxParams.delay && d.fxParams.delay.sync) {
+                    const t = (d.fxParams.delay.time ?? 0.375) * (60.0 / state.bpm);
+                    try { chainStage.node.port.postMessage({ type: 'param', stage: chainStage.index, param: 'time', value: Math.max(0, Math.min(16, t)) }); } catch (e) {}
+                }
                 const shared = typeof DroneSynth._getSharedEffect === 'function'
                     ? DroneSynth._getSharedEffect(d) : null;
                 if (state.bpm !== oldBpm && shared && shared.effectName === 'delay' &&
