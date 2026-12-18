@@ -6,7 +6,7 @@
 // MODULE 1: CONSTANTS & GLOBALS
 // =============================================
 
-const VERSION = "v0.76.21"; // Version aligned with blueprint
+const VERSION = "v0.76.22"; // Version aligned with blueprint
 let MAX_LOOPS = 10;
 const SAMPLER_HOTKEYS = ['a', 's', 'd', 'f', 'g', 'h', 'j', 'k', 'l', 'ç']; // Specific to Sampler Tracks
 const AUDIO_FORMATS= {
@@ -21,6 +21,10 @@ const state = {
     masterGain: null,
     masterMixer: null, // Node where all audio streams merge *before* masterGain
     
+    // Shared preset-keyed effect buses for linear effects (reverb,
+    // machineReverb, delay). Per-track mix/pan/volume stay independent.
+    sharedEffectBuses: true,
+
     // --- Master Bus FX ---
     masterEQ: null,
     masterComp: null,
@@ -950,6 +954,10 @@ class App {
             // Drop every node that belonged to the closed context. The module
             // init functions rebuild them on the next START.
             state.audioContext = null;
+            if (typeof SharedEffectBus !== 'undefined' && typeof SharedEffectBus.reset === 'function') {
+                SharedEffectBus.reset();
+                SharedEffectBus.setSuspended(false);
+            }
             state.outputNode = null;
             state.masterGain = null;
             state.masterMixer = null;
@@ -976,6 +984,8 @@ class App {
                 InputManager.helperGraph = null;
             }
 
+            // Drop any loop graph's shared bus route before the context closes.
+            if (typeof SharedEffectBus !== 'undefined' && typeof SharedEffectBus.setSuspended === 'function') SharedEffectBus.setSuspended(false);
             (state.loops || []).forEach((loop) => {
                 loop.graph = null;
                 loop.state = loop.audioBuffer ? 'stopped' : 'empty';
@@ -1070,6 +1080,7 @@ class App {
         state.isOverdubbing = false;
         state.masterRecording = false;
             if (window.DroneSynth && typeof DroneSynth.setSharedReverbEnabled === 'function') DroneSynth.setSharedReverbEnabled(true);
+        if (typeof SharedEffectBus !== 'undefined' && typeof SharedEffectBus.setSuspended === 'function') SharedEffectBus.setSuspended(false);
         (state.stemRecorders || []).forEach(r => { try { r.stop(); } catch(e) {} });
         state.stemRecorders = [];
         if (window.LoopManager) {
@@ -1873,6 +1884,21 @@ class App {
      */
     static _togglingMasterRec = false;
 
+    // Live master recording captures each track's wetDestination stream, so
+    // shared buses must be suspended and active graphs rebuilt privately before
+    // stem recorders start (otherwise shared wet output bypasses the stems).
+    static _setLoopSharedBusesSuspended(suspended) {
+        if (typeof SharedEffectBus === 'undefined' || typeof SharedEffectBus.setSuspended !== 'function') return;
+        SharedEffectBus.setSuspended(!!suspended);
+        (state.loops || []).forEach(l => {
+            if (l && l.state === 'playing' && l.graph &&
+                typeof l.graph.rebuild === 'function' &&
+                l.graph.nodes && l.graph.nodes.baseGain) {
+                try { l.graph.rebuild(); } catch (e) {}
+            }
+        });
+    }
+
     static async toggleMasterRecording() {
         if (this._togglingMasterRec) return;
         this._togglingMasterRec = true;
@@ -1888,9 +1914,10 @@ class App {
             state.masterChunks = [];
             state.inputChunks = [];
             state.stemRecorders = [];
-            // Stem recorders capture each drone's post-FX output, so rebuild
-            // with a private reverb per drone before capture begins.
+            // Stem recorders capture each drone's and loop's post-FX output, so
+            // suspend shared buses and rebuild private effects before capture begins.
             if (window.DroneSynth && typeof DroneSynth.setSharedReverbEnabled === 'function') DroneSynth.setSharedReverbEnabled(false);
+            this._setLoopSharedBusesSuspended(true);
 
             try {
             // Start Wet Stem Recorders
@@ -1946,6 +1973,7 @@ class App {
                 }
                 state.masterRecording = false;
             if (window.DroneSynth && typeof DroneSynth.setSharedReverbEnabled === 'function') DroneSynth.setSharedReverbEnabled(true);
+            this._setLoopSharedBusesSuspended(false);
                 UIManager.updateStatus();
                 return;
             }
@@ -1997,6 +2025,7 @@ class App {
                 // Always reset recording state even if stop promises reject
                 state.masterRecording = false;
             if (window.DroneSynth && typeof DroneSynth.setSharedReverbEnabled === 'function') DroneSynth.setSharedReverbEnabled(true);
+            this._setLoopSharedBusesSuspended(false);
                 state.masterRecorder = null;
                 state.inputRecorder = null;
                 state.stemRecorders = [];

@@ -822,6 +822,8 @@ class AudioGraph {
         this.scheduledTime = Number(startTime) || 0;
         this.immediate = false;
         this.retiredSources = new Set();
+        this._sharedEffect = null;
+        this._sharedEffectSpec = null;
     }
 
     /**
@@ -955,6 +957,15 @@ class AudioGraph {
             finalNode = panNodes.merger;
             this.nodes.pan = panNodes;
         }
+        this.nodes.finalNode = finalNode;
+
+        // Per-track dry/send split point for a shared last effect. Volume and
+        // pan are linear and commute with the linear shared effects, so the
+        // shared send can tap here and still honor per-track fader/pan/mute.
+        const dryGain = state.audioContext.createGain();
+        dryGain.gain.value = 1.0;
+        finalNode.connect(dryGain);
+        this.nodes.dryGain = dryGain;
 
        // --- 6. Loop VU Meter ---
        const loopAnalyser = state.audioContext.createAnalyser();
@@ -963,19 +974,24 @@ class AudioGraph {
        this.loop.analyser = loopAnalyser;
        this.loop.analyserData = new Float32Array(loopAnalyser.fftSize);
        this.loop.peak = this.loop.peak || { value: 0, lastUpdate: 0 };
-       finalNode.connect(loopAnalyser);
+       dryGain.connect(loopAnalyser);
        this.nodes.analyser = this.loop.analyser; // For cleanup
        
        // --- 7. Connect to Master ---
-        AudioEngine.connectToMaster(finalNode); // Connect to the main mix
+        AudioEngine.connectToMaster(dryGain); // Connect to the main mix
         if (this.loop.wetDestination) {
             // Recreate the wet destination node if the AudioContext was replaced
             if (this.loop.wetDestination.context !== state.audioContext) {
                 try { this.loop.wetDestination.disconnect(); } catch(e) {}
                 this.loop.wetDestination = state.audioContext.createMediaStreamDestination();
             }
-            finalNode.connect(this.loop.wetDestination);
+            dryGain.connect(this.loop.wetDestination);
         }
+        // The shared effect (if the last enabled effect is shareable) runs on
+        // its preset-keyed bus and feeds the master directly; only the dry path
+        // goes through dryGain. Exports suspend sharing so the private chain
+        // carries the full wet signal through this graph's output.
+        this._setupSharedEffect(finalNode, null, 0);
 
         // Graph construction can overrun a scheduled start; preserve phase at the actual start time.
         this.startTime = Math.max(this.scheduledTime, AudioEngine.currentTime);
@@ -1001,12 +1017,19 @@ class AudioGraph {
     buildEffectsChain(inputNode, reuseCache = null, fadeInEffectName = null, mixTimeMs = 0) {
         let currentNode = inputNode;
         this.nodes.effects = {};
+        const sharedSpec = this._getSharedEffectSpec();
+        this._sharedEffectSpec = sharedSpec;
         
         // Process each effect in signal chain order
         const chain = this.loop.signalChain || "QCATFODBVKZG";
         for (const effectChar of chain) {
             const effectName = this._getEffectByChar(effectChar);
             if (effectName && this.loop.effects[effectName]) {
+                // The last enabled shareable effect is built on the shared bus
+                // after volume/pan instead of as a private node in this chain.
+                if (sharedSpec && sharedSpec.effectName === effectName) {
+                    continue;
+                }
                 let effectNodes;
                 
                 // Attempt Reuse
@@ -1041,6 +1064,143 @@ class AudioGraph {
         }
         
         return currentNode;
+    }
+
+    static _canShareEffects() {
+        return typeof SharedEffectBus !== 'undefined' &&
+            SharedEffectBus &&
+            typeof SharedEffectBus.isEnabled === 'function' &&
+            SharedEffectBus.isEnabled();
+    }
+
+    _getSharedEffectSpec() {
+        if (!AudioGraph._canShareEffects()) return null;
+        const chain = this.loop.signalChain || "QCATFODBVKZG";
+        let lastEnabled = null;
+        for (const effectChar of chain) {
+            const effectName = this._getEffectByChar(effectChar);
+            if (effectName && this.loop.effects[effectName]) lastEnabled = effectName;
+        }
+        if (!lastEnabled || !SharedEffectBus.isShareable(lastEnabled)) return null;
+        const params = (this.loop.params && this.loop.params[lastEnabled]) ||
+            (typeof effects !== 'undefined' && effects ? effects[lastEnabled] : null) || {};
+        return { effectName: lastEnabled, params };
+    }
+
+    _setupSharedEffect(tapNode, fadeInEffectName = null, mixTimeMs = 0) {
+        this._sharedEffect = null;
+        const spec = this._sharedEffectSpec;
+        if (!spec || !AudioGraph._canShareEffects()) return false;
+        if (!tapNode || !this.nodes.dryGain) return false;
+        const ctx = state.audioContext;
+        if (!ctx) return false;
+        const effectName = spec.effectName;
+        const params = spec.params || {};
+        const graph = this;
+        const handle = SharedEffectBus.acquire({
+            effectName,
+            params,
+            context: ctx,
+            create: (input) => graph._createEffectNode(effectName, input),
+            connect: (output) => {
+                try {
+                    if (typeof AudioEngine !== 'undefined' && AudioEngine.connectToMaster) {
+                        AudioEngine.connectToMaster(output);
+                    } else if (state.masterMixer && output.connect) {
+                        output.connect(state.masterMixer);
+                    }
+                } catch (e) {}
+            },
+            destroy: (entry) => {
+                try { graph.destroyEffects({ [effectName]: entry.nodes }); } catch (e) {}
+            },
+        });
+        if (!handle) return false;
+
+        const sendGain = ctx.createGain();
+        const gains = SharedEffectBus.gainsFor(effectName, params);
+        const dryGain = this.nodes.dryGain;
+        const now = (typeof AudioEngine !== 'undefined' && Number.isFinite(AudioEngine.currentTime))
+            ? AudioEngine.currentTime
+            : (Number.isFinite(ctx.currentTime) ? ctx.currentTime : 0);
+        try {
+            tapNode.connect(sendGain);
+            sendGain.connect(handle.input);
+        } catch (e) {}
+
+        if (fadeInEffectName === effectName && mixTimeMs > 20) {
+            try {
+                dryGain.gain.cancelScheduledValues(now);
+                sendGain.gain.cancelScheduledValues(now);
+                dryGain.gain.setValueAtTime(0, now);
+                sendGain.gain.setValueAtTime(0, now);
+                dryGain.gain.linearRampToValueAtTime(gains.dry, now + mixTimeMs / 1000);
+                sendGain.gain.linearRampToValueAtTime(gains.wet, now + mixTimeMs / 1000);
+            } catch (e) {
+                dryGain.gain.value = gains.dry;
+                sendGain.gain.value = gains.wet;
+            }
+        } else {
+            try { dryGain.gain.value = gains.dry; } catch (e) {}
+            try { sendGain.gain.value = gains.wet; } catch (e) {}
+        }
+
+        this.nodes.sendGain = sendGain;
+        this._sharedEffect = {
+            effectName,
+            key: handle.key,
+            handle,
+            dryGain,
+            sendGain,
+            tapNode,
+            input: handle.input,
+        };
+        return true;
+    }
+
+    _detachSharedEffect() {
+        const shared = this._sharedEffect;
+        if (!shared) return null;
+        this._sharedEffect = null;
+        try { if (shared.tapNode) shared.tapNode.disconnect(shared.sendGain); } catch (e) {}
+        try { if (shared.sendGain) shared.sendGain.disconnect(); } catch (e) {}
+        if (shared.dryGain && shared.dryGain.gain) {
+            try { shared.dryGain.gain.cancelScheduledValues(0); } catch (e) {}
+            try { shared.dryGain.gain.value = 1; } catch (e) {}
+        }
+        if (this.nodes && this.nodes.sendGain === shared.sendGain) this.nodes.sendGain = null;
+        return shared;
+    }
+
+    _releaseSharedEffect() {
+        const shared = this._detachSharedEffect();
+        if (shared && typeof SharedEffectBus !== 'undefined' && typeof SharedEffectBus.release === 'function') {
+            SharedEffectBus.release(shared.handle);
+        }
+    }
+
+    updateSharedEffectGains(now, fadeMs = 0) {
+        const shared = this._sharedEffect;
+        if (!shared || typeof SharedEffectBus === 'undefined') return false;
+        const params = (this.loop.params && this.loop.params[shared.effectName]) || {};
+        const gains = SharedEffectBus.gainsFor(shared.effectName, params);
+        const t = Number.isFinite(now) ? now
+            : ((typeof AudioEngine !== 'undefined' && Number.isFinite(AudioEngine.currentTime))
+                ? AudioEngine.currentTime : 0);
+        const apply = (param, value) => {
+            if (!param) return;
+            try {
+                param.cancelScheduledValues(t);
+                try { param.setValueAtTime(Number.isFinite(param.value) ? param.value : value, t); } catch (e) {}
+                if (fadeMs > 20) param.linearRampToValueAtTime(value, t + fadeMs / 1000);
+                else param.setValueAtTime(value, t);
+            } catch (e) {
+                try { param.value = value; } catch (_) {}
+            }
+        };
+        apply(shared.dryGain && shared.dryGain.gain, gains.dry);
+        apply(shared.sendGain && shared.sendGain.gain, gains.wet);
+        return true;
     }
 
     _createGriz(inputNode) {
@@ -1812,6 +1972,10 @@ class AudioGraph {
 
             // 2. Rebuild immediately on main thread while fade-out ramps down
             const oldEffects = this.nodes.effects;
+            // Detach the old send now, but release its bus handle only after
+            // the new chain has acquired its bus: if the same shared preset
+            // remains last, that keeps the existing processor and its tail alive.
+            const oldShared = this._detachSharedEffect();
             this.detachEffects(oldEffects);
             this.nodes.baseGain.disconnect();
 
@@ -1821,6 +1985,15 @@ class AudioGraph {
 
             // 4. Destroy whatever wasn't reused
             this.destroyEffects(oldEffects);
+
+            // 4b. Re-attach a shared last effect (if the new chain has one),
+            // crossfading its send/gains when it was just switched on.
+            const tapNode = this.nodes.finalNode ||
+                (this.nodes.pan && this.nodes.pan.merger) || volNode;
+            this._setupSharedEffect(tapNode, fadeInEffectName, mixTimeMs);
+            if (oldShared && typeof SharedEffectBus !== 'undefined' && typeof SharedEffectBus.release === 'function') {
+                SharedEffectBus.release(oldShared.handle);
+            }
 
             // 5. Schedule fade-in to start when fade-out completes
             if (volNode && volNode.gain) {
@@ -1867,12 +2040,15 @@ class AudioGraph {
         };
 
         // Disconnect effects first, including special nodes
+        this._releaseSharedEffect();
         this.cleanupEffects();
 
         // Disconnect main chain
         disconnect(this.nodes.source);
         disconnect(this.nodes.baseGain);
         disconnect(this.nodes.volume);
+        disconnect(this.nodes.dryGain);
+        disconnect(this.nodes.sendGain);
 		disconnect(this.nodes.analyser);
         
         if (this.nodes.pan) {

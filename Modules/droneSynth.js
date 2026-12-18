@@ -75,10 +75,14 @@ class DroneSynth {
     // the same reverb settings; linearity makes the summed wet output identical
     // to summing each drone's own wet output.
     static _sharedReverbs = new Map();
+    static _sharedMachineReverbs = new Map();
+    static _sharedDelays = new Map();
     // Stem capture and wet export need a private reverb per drone so each wet
     // stem is complete. Sharing is suspended for the duration and restored
     // afterwards.
     static SHARE_REVERB = true;
+    // Generic sharing switch for reverb, machineReverb and delay.
+    static SHARE_EFFECTS = true;
     // After a drone stops, its effects (especially convolution reverbs) keep
     // processing silence while still connected. Give the tail time to decay,
     // then drop the chain from the bus; starting the drone reconnects it.
@@ -190,7 +194,7 @@ class DroneSynth {
             }
         } else {
             this.instances.forEach(synth => {
-                this._releaseSharedReverb(synth);
+                this._releaseSharedEffect(synth);
                 if (synth._idleDisconnectTimer) { clearTimeout(synth._idleDisconnectTimer); synth._idleDisconnectTimer = null; }
                 if (synth.output) try { synth.output.disconnect(); } catch(e){}
                 if (synth.fxInput) try { synth.fxInput.disconnect(); } catch(e){}
@@ -214,12 +218,8 @@ class DroneSynth {
                 synth.voices = {}; // Clear active old context voices
                 if (state.audioContext) synth.wetDestination = state.audioContext.createMediaStreamDestination();
             });
-            // Any shared reverbs from the old context are stale now.
-            for (const entry of this._sharedReverbs.values()) {
-                try { if (entry.output) entry.output.disconnect(); } catch (e) {}
-                try { if (this.helperGraph && entry.nodes) this.helperGraph.destroyEffects({ reverb: entry.nodes }); } catch (e) {}
-            }
-            this._sharedReverbs.clear();
+            // Any shared effect buses from the old context are stale now.
+            this._clearSharedEffects();
         }
         this.renderAll();
         this.bindStepEditor();
@@ -1036,83 +1036,179 @@ class DroneSynth {
         if(container) container.innerHTML = this.generateFxTogglesHtml(synth);
     }
 
-    // ---- Shared reverb send ----
-    // The key excludes mix/volume: those are folded into each drone's send and
-    // dry gains, so drones can share the wet processor with different mixes.
-    static _reverbShareKey(synth) {
-        const p = (synth && synth.fxParams && synth.fxParams.reverb) || {};
+    // ---- Shared effect send ----
+    // Only the last enabled effect can be shared: its wet output then goes
+    // straight to the bus, so summing it is mathematically identical to summing
+    // each drone's own wet output. reverb, machineReverb and delay are linear;
+    // nonlinear/per-voice effects stay private. The key excludes mix/volume:
+    // those fold into each drone's own send and dry gains, so drones can share
+    // one wet processor with different mixes.
+    static _sharedMapFor(effectName) {
+        if (effectName === 'machineReverb') return this._sharedMachineReverbs;
+        if (effectName === 'delay') return this._sharedDelays;
+        return this._sharedReverbs;
+    }
+
+    static _sharedHandleField(effectName) {
+        if (effectName === 'machineReverb') return '_sharedMachineReverb';
+        if (effectName === 'delay') return '_sharedDelay';
+        return '_sharedReverb';
+    }
+
+    static _getSharedEffect(synth) {
+        if (!synth) return null;
+        return synth._sharedReverb || synth._sharedMachineReverb || synth._sharedDelay || null;
+    }
+
+    static _sharedKey(synth, effectName) {
+        const p = (synth && synth.fxParams && synth.fxParams[effectName]) || {};
         const sampleRate = state.audioContext ? state.audioContext.sampleRate : 0;
+        const num = (value, fallback) => {
+            const n = Number(value);
+            return Number.isFinite(n) ? n : fallback;
+        };
+        const round = (value, scale) => Math.round(num(value, 0) * scale);
+        if (effectName === 'machineReverb') {
+            return [
+                'machineReverb',
+                sampleRate,
+                round(p.decay ?? 4, 1000),
+                round(p.feedback ?? 0.4, 1000),
+                round(p.warp ?? 0.2, 1000),
+                Math.round(num(p.lowCut, 100)),
+                Math.round(num(p.highCut, 8000)),
+            ].join('|');
+        }
+        if (effectName === 'delay') {
+            const bpmVal = (typeof state !== 'undefined' && state) ? Number(state.bpm) : 120;
+            const bpm = Number.isFinite(bpmVal) && bpmVal > 0 ? bpmVal : 120;
+            let t = num(p.time, 0.375);
+            if (p.sync) t = t * (60 / Math.max(10, bpm));
+            return [
+                'delay',
+                sampleRate,
+                Math.round(t * 1e6),
+                round(p.repetitions ?? 4, 1000),
+                Math.round(num(p.damp, 3000)),
+                round(p.panSpeed ?? 0, 1000),
+                round(p.panDepth ?? 0.8, 1000),
+            ].join('|');
+        }
         return [
             'reverb',
             sampleRate,
             p.room || '',
-            Math.round((p.duration ?? 1.2) * 1000),
-            Math.round((p.decay ?? 1.8) * 1000),
-            Math.round(p.damp ?? 20000),
-            Math.round((p.predelay ?? 0) * 1000),
+            round(p.duration ?? 1.2, 1000),
+            round(p.decay ?? 1.8, 1000),
+            Math.round(num(p.damp, 20000)),
+            round(p.predelay ?? 0, 1000),
         ].join('|');
     }
 
-    static _acquireSharedReverb(synth) {
+    static _reverbShareKey(synth) {
+        return this._sharedKey(synth, 'reverb');
+    }
+
+    static _acquireSharedEffect(synth, effectName) {
         if (!this.helperGraph || !state.audioContext || !this.bus) return null;
-        const key = this._reverbShareKey(synth);
-        let entry = this._sharedReverbs.get(key);
+        const key = this._sharedKey(synth, effectName);
+        const map = this._sharedMapFor(effectName);
+        let entry = map.get(key);
         if (!entry) {
             const ctx = state.audioContext;
             const input = ctx.createGain();
-            const built = this.helperGraph._createReverb(input);
+            let built;
+            if (effectName === 'reverb' && typeof this.helperGraph._createReverb === 'function') {
+                built = this.helperGraph._createReverb(input);
+            } else if (typeof this.helperGraph._createNativeEffect === 'function') {
+                built = this.helperGraph._createNativeEffect(effectName, input);
+            } else {
+                built = this.helperGraph._createEffectNode(effectName, input);
+            }
             if (!built || !built.output) return null;
             // Wet-only: the dry path stays in each drone's own chain, so the
             // shared processor must not add the summed dry signal again.
-            try {
-                if (built.dry) input.disconnect(built.dry);
-            } catch (e) {}
-            if (built.dry) built.dry.gain.value = 0;
-            if (built.wet) built.wet.gain.value = 1;
-            built.output.gain.value = 1;
+            if (built.dry && built.dry.gain) {
+                try { built.dry.gain.value = 0; } catch (e) {}
+            }
+            if (built.wet && built.wet.gain) {
+                try { built.wet.gain.value = 1; } catch (e) {}
+            }
+            if (built.output.gain) {
+                try { built.output.gain.value = 1; } catch (e) {}
+            }
             try { built.output.connect(this.bus); } catch (e) {}
             entry = {
                 key,
+                effectName,
                 input,
                 output: built.output,
                 nodes: built.nodes,
                 refs: 0,
             };
-            this._sharedReverbs.set(key, entry);
+            map.set(key, entry);
         }
         entry.refs += 1;
         return entry;
     }
 
-    static _releaseSharedReverb(synth) {
-        const shared = synth && synth._sharedReverb;
+    static _acquireSharedReverb(synth) {
+        return this._acquireSharedEffect(synth, 'reverb');
+    }
+
+    static _releaseSharedEffect(synth) {
+        const shared = this._getSharedEffect(synth);
         if (!shared) return;
         if (synth.output && shared.sendGain) {
             try { synth.output.disconnect(shared.sendGain); } catch (e) {}
         }
         try { if (shared.sendGain) shared.sendGain.disconnect(); } catch (e) {}
         try { if (shared.dryGain) shared.dryGain.disconnect(); } catch (e) {}
+        const effectName = shared.effectName || 'reverb';
         synth._sharedReverb = null;
-        const entry = this._sharedReverbs.get(shared.key);
+        synth._sharedMachineReverb = null;
+        synth._sharedDelay = null;
+        const map = this._sharedMapFor(effectName);
+        const entry = map.get(shared.key);
         if (!entry) return;
         entry.refs -= 1;
         if (entry.refs <= 0) {
             try { if (entry.output) entry.output.disconnect(); } catch (e) {}
             try {
-                if (this.helperGraph && entry.nodes) this.helperGraph.destroyEffects({ reverb: entry.nodes });
+                if (this.helperGraph && entry.nodes) {
+                    this.helperGraph.destroyEffects({ [effectName]: entry.nodes });
+                }
             } catch (e) {}
-            this._sharedReverbs.delete(shared.key);
+            map.delete(shared.key);
         }
     }
 
-    static _updateSharedReverbGains(synth, now, fadeMs = 0) {
-        const shared = synth && synth._sharedReverb;
+    static _releaseSharedReverb(synth) {
+        return this._releaseSharedEffect(synth);
+    }
+
+    static _sharedGains(synth, effectName) {
+        const p = (synth && synth.fxParams && synth.fxParams[effectName]) || {};
+        const defaults = (typeof effects !== 'undefined' && effects && effects[effectName]) || {};
+        const num = (value, fallback) => {
+            const n = Number(value);
+            return Number.isFinite(n) ? n : fallback;
+        };
+        const mix = Math.max(0, Math.min(1, num(p.mix, num(defaults.mix, 0.5))));
+        let volume = 1;
+        if (effectName === 'reverb') {
+            volume = num(p.volume, num(defaults.volume, 1));
+        } else if (p.volume !== undefined) {
+            volume = num(p.volume, 1);
+        }
+        return { dry: (1 - mix) * volume, wet: mix * volume };
+    }
+
+    static _updateSharedEffectGains(synth, now, fadeMs = 0) {
+        const shared = this._getSharedEffect(synth);
         if (!shared) return false;
-        const p = (synth.fxParams && synth.fxParams.reverb) || {};
-        const mix = Math.max(0, Math.min(1, p.mix ?? 0.15));
-        const volume = p.volume ?? 1;
-        const dry = (1 - mix) * volume;
-        const wet = mix * volume;
+        const effectName = shared.effectName || 'reverb';
+        const gains = this._sharedGains(synth, effectName);
         const t = Number.isFinite(now) ? now : (state.audioContext ? state.audioContext.currentTime : 0);
         const apply = (param, value) => {
             if (!param) return;
@@ -1123,9 +1219,28 @@ class DroneSynth {
                 else param.setValueAtTime(value, t);
             } catch (e) {}
         };
-        apply(shared.dryGain && shared.dryGain.gain, dry);
-        apply(shared.sendGain && shared.sendGain.gain, wet);
+        apply(shared.dryGain && shared.dryGain.gain, gains.dry);
+        apply(shared.sendGain && shared.sendGain.gain, gains.wet);
         return true;
+    }
+
+    static _updateSharedReverbGains(synth, now, fadeMs = 0) {
+        return this._updateSharedEffectGains(synth, now, fadeMs);
+    }
+
+    static _clearSharedEffects() {
+        for (const effectName of ['reverb', 'machineReverb', 'delay']) {
+            const map = this._sharedMapFor(effectName);
+            for (const entry of map.values()) {
+                try { if (entry.output) entry.output.disconnect(); } catch (e) {}
+                try {
+                    if (this.helperGraph && entry.nodes) {
+                        this.helperGraph.destroyEffects({ [effectName]: entry.nodes });
+                    }
+                } catch (e) {}
+            }
+            map.clear();
+        }
     }
 
     static rebuildAllFxChains() {
@@ -1138,9 +1253,14 @@ class DroneSynth {
 
     static setSharedReverbEnabled(enabled) {
         const next = !!enabled;
-        if (this.SHARE_REVERB === next) return;
+        if (this.SHARE_REVERB === next && this.SHARE_EFFECTS === next) return;
         this.SHARE_REVERB = next;
+        this.SHARE_EFFECTS = next;
         this.rebuildAllFxChains();
+    }
+
+    static setSharedEffectsEnabled(enabled) {
+        return this.setSharedReverbEnabled(enabled);
     }
 
     static rebuildFxChain(id = -1, fadeInEffectName = null, mixTimeMs = 0) {
@@ -1150,8 +1270,8 @@ class DroneSynth {
         this.helperGraph.loop.params = synth.fxParams;
 
         // Drop the previous shared send before rebuilding; this decrements the
-        // reference count and destroys the convolver when the last drone leaves.
-        this._releaseSharedReverb(synth);
+        // reference count and destroys the processor when the last drone leaves.
+        this._releaseSharedEffect(synth);
 
         // Cleanup old chain exits but keep effect internals for reuse, so
         // toggling one drone effect does not destroy every delay/reverb tail.
@@ -1168,12 +1288,18 @@ class DroneSynth {
         }
         // Only the last enabled effect can be shared: its wet output then goes
         // straight to the bus, so summing it is mathematically identical to
-        // summing each drone's own wet output. Reverb is the expensive one.
-        const shareReverb = this.SHARE_REVERB &&
-            enabled.length > 0 &&
-            enabled[enabled.length - 1] === 'reverb' &&
-            typeof this.helperGraph._createReverb === 'function';
-        const limit = shareReverb ? enabled.length - 1 : enabled.length;
+        // summing each drone's own wet output. reverb, machineReverb and delay
+        // are linear; nonlinear/per-voice effects stay private.
+        const lastEnabled = enabled.length > 0 ? enabled[enabled.length - 1] : null;
+        const shareable = ['reverb', 'machineReverb', 'delay'];
+        const sharingOn = this.SHARE_EFFECTS !== false && this.SHARE_REVERB !== false;
+        const hasFactory = lastEnabled === 'reverb'
+            ? typeof this.helperGraph._createReverb === 'function'
+            : (typeof this.helperGraph._createNativeEffect === 'function' ||
+                typeof this.helperGraph._createEffectNode === 'function');
+        const sharedName = (sharingOn && lastEnabled && shareable.indexOf(lastEnabled) !== -1 && hasFactory)
+            ? lastEnabled : null;
+        const limit = sharedName ? enabled.length - 1 : enabled.length;
 
         let lastNode = synth.fxInput;
         
@@ -1198,39 +1324,41 @@ class DroneSynth {
             }
         }
 
-        if (shareReverb) {
-            const shared = this._acquireSharedReverb(synth);
+        if (sharedName) {
+            const shared = this._acquireSharedEffect(synth, sharedName);
             if (shared) {
-                const p = synth.fxParams.reverb || {};
-                const mix = Math.max(0, Math.min(1, p.mix ?? 0.15));
-                const volume = p.volume ?? 1;
+                const gains = this._sharedGains(synth, sharedName);
                 const dryGain = state.audioContext.createGain();
                 const sendGain = state.audioContext.createGain();
                 const now = state.audioContext.currentTime;
-                if (fadeInEffectName === 'reverb' && mixTimeMs > 20) {
+                if (fadeInEffectName === sharedName && mixTimeMs > 20) {
                     try {
-                        dryGain.gain.setValueAtTime(1, now);
+                        dryGain.gain.setValueAtTime(0, now);
                         sendGain.gain.setValueAtTime(0, now);
-                        dryGain.gain.linearRampToValueAtTime((1 - mix) * volume, now + mixTimeMs / 1000);
-                        sendGain.gain.linearRampToValueAtTime(mix * volume, now + mixTimeMs / 1000);
+                        dryGain.gain.linearRampToValueAtTime(gains.dry, now + mixTimeMs / 1000);
+                        sendGain.gain.linearRampToValueAtTime(gains.wet, now + mixTimeMs / 1000);
                     } catch (e) {
-                        dryGain.gain.value = (1 - mix) * volume;
-                        sendGain.gain.value = mix * volume;
+                        dryGain.gain.value = gains.dry;
+                        sendGain.gain.value = gains.wet;
                     }
                 } else {
-                    dryGain.gain.value = (1 - mix) * volume;
-                    sendGain.gain.value = mix * volume;
+                    dryGain.gain.value = gains.dry;
+                    sendGain.gain.value = gains.wet;
                 }
                 try { lastNode.connect(dryGain); } catch (e) {}
                 lastNode = dryGain;
-                synth._sharedReverb = { key: shared.key, input: shared.input, dryGain, sendGain };
+                const handle = { effectName: sharedName, key: shared.key, input: shared.input, dryGain, sendGain };
+                synth._sharedReverb = null;
+                synth._sharedMachineReverb = null;
+                synth._sharedDelay = null;
+                synth[this._sharedHandleField(sharedName)] = handle;
             } else {
-                // No context/bus: fall back to a private reverb instance.
-                const res = this.helperGraph._createEffectNode('reverb', lastNode);
+                // No context/bus: fall back to a private effect instance.
+                const res = this.helperGraph._createEffectNode(sharedName, lastNode);
                 lastNode = res.output;
-                synth.fxChain.nodes.reverb = res.nodes;
-                if (fadeInEffectName === 'reverb' && mixTimeMs > 20) {
-                    EffectManager.applyMixInFade(res.nodes, 'reverb', mixTimeMs, synth.fxParams);
+                synth.fxChain.nodes[sharedName] = res.nodes;
+                if (fadeInEffectName === sharedName && mixTimeMs > 20) {
+                    EffectManager.applyMixInFade(res.nodes, sharedName, mixTimeMs, synth.fxParams);
                 }
             }
         }
@@ -1266,11 +1394,12 @@ class DroneSynth {
         }
         synth.outputConnected = true;
 
-        // Shared reverb is fed post-volume so mute/solo and the channel fader
+        // Shared effect is fed post-volume so mute/solo and the channel fader
         // apply to the send as well. Its output already lands on the drone bus.
-        if (synth._sharedReverb) {
-            try { synth.output.connect(synth._sharedReverb.sendGain); } catch (e) {}
-            try { synth._sharedReverb.sendGain.connect(synth._sharedReverb.input); } catch (e) {}
+        const sharedHandle = this._getSharedEffect(synth);
+        if (sharedHandle) {
+            try { synth.output.connect(sharedHandle.sendGain); } catch (e) {}
+            try { sharedHandle.sendGain.connect(sharedHandle.input); } catch (e) {}
         }
     }
 
@@ -2731,7 +2860,7 @@ class DroneSynth {
         this.stopAll();
         this.voicePool = []; // Clear stale voices from old context/instances
         this.instances.forEach(i => {
-            this._releaseSharedReverb(i);
+            this._releaseSharedEffect(i);
             if (i.output) { try{ i.output.disconnect(); } catch(e){} }
             if (i.fxInput) { try{ i.fxInput.disconnect(); } catch(e){} }
             if (i.dryDestination) { try{ i.dryDestination.disconnect(); } catch(e){} }

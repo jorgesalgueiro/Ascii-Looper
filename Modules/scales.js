@@ -285,6 +285,14 @@ class SyncManager {
 
         state.loops.forEach((loop, index) => {
             if (loop.graph && loop.graph.nodes.effects) updateTimeBasedFX(loop.graph.nodes.effects, loop.params);
+            // A shared synced delay lives on a preset-keyed bus keyed by its
+            // resolved delay time, so a tempo change must re-acquire it.
+            if (state.bpm !== oldBpm && loop.graph && loop.graph._sharedEffect &&
+                loop.graph._sharedEffect.effectName === 'delay' &&
+                loop.params && loop.params.delay && loop.params.delay.sync &&
+                loop.graph.nodes && loop.graph.nodes.baseGain) {
+                try { loop.graph.rebuild(); } catch (e) {}
+            }
             if (loop.state !== 'playing' || !loop.graph || !loop.graph.nodes || !loop.graph.nodes.source) return;
 
             const previousRate = previousRates[index];
@@ -370,6 +378,12 @@ class SyncManager {
             DroneSynth.instances.forEach(d => {
                 if (state.bpm !== oldBpm || state.syncEnabled !== wasSynced) d.nextStepTime = 0;
                 if (d.fxChain && d.fxChain.nodes) updateTimeBasedFX(d.fxChain.nodes, d.fxParams);
+                const shared = typeof DroneSynth._getSharedEffect === 'function'
+                    ? DroneSynth._getSharedEffect(d) : null;
+                if (state.bpm !== oldBpm && shared && shared.effectName === 'delay' &&
+                    d.fxParams && d.fxParams.delay && d.fxParams.delay.sync) {
+                    try { DroneSynth.rebuildFxChain(d.id); } catch (e) {}
+                }
             });
         }
 

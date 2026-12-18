@@ -50,7 +50,7 @@ function createHarness() {
 
     const helperGraph = {
         loop: { params: {} },
-        _getEffectByChar: (char) => ({ Q: 'eq', B: 'reverb', D: 'delay' }[char] || null),
+        _getEffectByChar: (char) => ({ Q: 'eq', B: 'reverb', V: 'machineReverb', D: 'delay', T: 'distortion' }[char] || null),
         _createReverb(input) {
             const convolver = gain();
             const dry = gain();
@@ -102,6 +102,8 @@ function createHarness() {
         document: { getElementById: () => null, activeElement: null },
         effects: {
             reverb: { duration: 1.2, decay: 1.8, damp: 20000, predelay: 0, mix: 0.15, volume: 1 },
+            machineReverb: { decay: 4, feedback: 0.4, warp: 0.2, mix: 0.4, lowCut: 100, highCut: 8000 },
+            delay: { time: 0.375, repetitions: 4, damp: 3000, mix: 0.4, sync: false, panSpeed: 0, panDepth: 0.8 },
         },
         setTimeout,
         clearTimeout,
@@ -201,4 +203,66 @@ test('rebuilding the same drone reuses the shared instance without leaking a ref
     drone.rebuildFxChain(0);
     assert.equal(drone._sharedReverbs.size, 1);
     assert.equal([...drone._sharedReverbs.values()][0].refs, 2);
+});
+
+test('drones share machineReverb and delay buses by preset while keeping per-track mix', () => {
+    const { drone, addSynth, context } = createHarness();
+    drone._sharedMachineReverbs.clear();
+    drone._sharedDelays.clear();
+
+    const addEffectSynth = (id, chain, fxName, fxState, params) => {
+        const synth = addSynth(id);
+        synth.signalChain = chain;
+        synth.fxState.reverb = false;
+        synth.fxState[fxName] = true;
+        synth.fxParams[fxName] = Object.assign({}, context.effects[fxName], params || {});
+        return synth;
+    };
+
+    const m1 = addEffectSynth(0, 'V', 'machineReverb', null, { mix: 0.2 });
+    const m2 = addEffectSynth(1, 'V', 'machineReverb', null, { mix: 0.7 });
+    drone.rebuildFxChain(0);
+    drone.rebuildFxChain(1);
+    assert.equal(drone._sharedMachineReverbs.size, 1, 'same machineReverb preset shares one bus');
+    assert.ok(m1._sharedMachineReverb && m2._sharedMachineReverb);
+    assert.equal(m1.fxChain.nodes.machineReverb, undefined);
+    assert.ok(Math.abs(m1._sharedMachineReverb.dryGain.gain.value - 0.8) < 1e-9);
+    assert.ok(Math.abs(m1._sharedMachineReverb.sendGain.gain.value - 0.2) < 1e-9);
+    assert.ok(Math.abs(m2._sharedMachineReverb.dryGain.gain.value - 0.3) < 1e-9);
+    assert.ok(Math.abs(m2._sharedMachineReverb.sendGain.gain.value - 0.7) < 1e-9);
+
+    // Different feedback changes the bus key.
+    m2.fxParams.machineReverb.feedback = 0.7;
+    drone.rebuildFxChain(1);
+    assert.equal(drone._sharedMachineReverbs.size, 2);
+
+    // Delay behaves the same way; synced time keys by resolved BPM.
+    const d1 = addEffectSynth(2, 'D', 'delay', null, { mix: 0.3, sync: true, time: 1 });
+    const d2 = addEffectSynth(3, 'D', 'delay', null, { mix: 0.6, sync: true, time: 1 });
+    drone.rebuildFxChain(2);
+    drone.rebuildFxChain(3);
+    assert.equal(drone._sharedDelays.size, 1, 'same synced delay shares one bus');
+    assert.ok(d1._sharedDelay && d2._sharedDelay);
+    assert.equal(d1.fxChain.nodes.delay, undefined);
+
+    context.state.bpm = 90;
+    d1.fxParams.delay.time = 1;
+    drone.rebuildFxChain(2);
+    assert.equal(drone._sharedDelays.size, 2, 'tempo change re-keys the synced delay');
+    assert.ok(d1._sharedDelay && d1._sharedDelay.key !== d2._sharedDelay.key);
+});
+
+test('nonlinear drone effects stay private even when last', () => {
+    const { drone, addSynth, context } = createHarness();
+    const synth = addSynth(0);
+    synth.signalChain = 'T';
+    synth.fxState.reverb = false;
+    synth.fxState.distortion = true;
+    synth.fxParams.distortion = { amount: 30, shape: 0.5, tone: 4000, volume: 0.8, mix: 1 };
+    drone._sharedReverbs.clear();
+    drone._sharedMachineReverbs.clear();
+    drone._sharedDelays.clear();
+    drone.rebuildFxChain(0);
+    assert.equal(drone._getSharedEffect(synth), null);
+    assert.ok(synth.fxChain.nodes.distortion, 'distortion remains a private chain node');
 });

@@ -2584,20 +2584,31 @@ class EffectManager {
         } catch(e) {}
     }
 
+    static _getSharedEffectForToggle(obj, type) {
+        if (type === 'drone') {
+            return (typeof DroneSynth !== 'undefined' && typeof DroneSynth._getSharedEffect === 'function')
+                ? DroneSynth._getSharedEffect(obj) : null;
+        }
+        if (type === 'loop' && obj && obj.graph) {
+            return obj.graph._sharedEffect || null;
+        }
+        return null;
+    }
+
     static handleEffectToggleFade(obj, type, effectName) {
         const mixTimeMs = this.getFxMixTimeMs();
         const effectsState = (type === 'input') ? obj.masterEffectsState : (type === 'drone' ? obj.fxState : obj.effects);
         
         if (effectsState[effectName]) {
             // Turning OFF
-            if (type === 'drone' && effectName === 'reverb' && obj._sharedReverb) {
-                // Shared reverb nodes are not in obj.fxChain.nodes; fade the
-                // per-drone dry/send pair instead of cutting the bus abruptly.
+            const sharedFx = this._getSharedEffectForToggle(obj, type);
+            if (sharedFx && sharedFx.effectName === effectName) {
+                // Shared effect nodes are not in the chain's node list; fade the
+                // per-track dry/send pair instead of cutting the bus abruptly.
                 if (mixTimeMs > 20) {
                     const now = AudioEngine.currentTime;
-                    const shared = obj._sharedReverb;
-                    AudioEngine.scheduledFade(shared.dryGain, 1.0, now, mixTimeMs);
-                    AudioEngine.scheduledFade(shared.sendGain, 0.0, now, mixTimeMs);
+                    AudioEngine.scheduledFade(sharedFx.dryGain, 1.0, now, mixTimeMs);
+                    AudioEngine.scheduledFade(sharedFx.sendGain, 0.0, now, mixTimeMs);
                     effectsState[effectName] = false;
                     this.updateUI(obj, type);
                     const rebuildKey = '_rebuildTimeout_' + effectName;
@@ -3254,19 +3265,20 @@ class EffectManager {
             const id = parseInt(this.activeTab.split('-')[1]);
             const synth = DroneSynth.instances[id];
             if (synth) {
-                // A shared reverb lives outside this drone's node list. Mix and
-                // volume fold into the local dry/send gains; damp/predelay
-                // change the share key, so the chain is rebuilt (which either
-                // joins another shared instance or starts a new one).
-                if (synth._sharedReverb && effectType === 'reverb') {
-                    if (param === 'mix' || param === 'volume') {
-                        DroneSynth._updateSharedReverbGains(synth, now, 25);
-                        return;
+                // A shared effect lives outside this drone's node list. Mix and
+                // volume fold into the local dry/send gains; anything that
+                // changes the share key rebuilds so it joins another bus or
+                // starts a new one (with a short crossfade).
+                const shared = typeof DroneSynth._getSharedEffect === 'function'
+                    ? DroneSynth._getSharedEffect(synth) : (synth._sharedReverb || null);
+                if (shared && shared.effectName === effectType) {
+                    const gainParam = param === 'mix' || (effectType === 'reverb' && param === 'volume');
+                    if (gainParam) {
+                        DroneSynth._updateSharedEffectGains(synth, now, 25);
+                    } else {
+                        DroneSynth.rebuildFxChain(id, effectType, 30);
                     }
-                    if (param === 'damp' || param === 'predelay') {
-                        DroneSynth.rebuildFxChain(id);
-                        return;
-                    }
+                    return;
                 }
                 const mockLoop = { graph: {
                     nodes: { effects: synth.fxChain.nodes },
@@ -3280,6 +3292,18 @@ class EffectManager {
         } else if (typeof this.activeTab === 'number') {
             const loop = state.loops[this.activeTab];
             if (loop.state === 'playing' && loop.graph) {
+                 const shared = loop.graph._sharedEffect;
+                 if (shared && shared.effectName === effectType) {
+                     // Same split as drones: per-track mix/volume stay local,
+                     // everything else changes the bus key and rebuilds.
+                     const gainParam = param === 'mix' || (effectType === 'reverb' && param === 'volume');
+                     if (gainParam) {
+                         loop.graph.updateSharedEffectGains(now, 25);
+                     } else {
+                         loop.graph.rebuild(effectType, 30);
+                     }
+                     return;
+                 }
                  this.updateLoopNode(loop, effectType, param, value, now);
             }
         }

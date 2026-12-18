@@ -1212,6 +1212,12 @@ class ProjectManager {
 
     static _exporting = false;
 
+    static _suspendSharedEffectBuses(suspended) {
+        if (typeof SharedEffectBus !== 'undefined' && typeof SharedEffectBus.setSuspended === 'function') {
+            SharedEffectBus.setSuspended(!!suspended);
+        }
+    }
+
     /**
      * Exports both Dry and Wet signals for Loops and Drones via real-time hidden bouncing.
      */
@@ -1249,6 +1255,9 @@ class ProjectManager {
             rec.ondataavailable = e => chunks.push(e.data);
 
             if (wasPlaying) loop.stop();
+            // The bounce must carry the complete effect tail through the
+            // export graph's own output tap, so build it privately.
+            this._suspendSharedEffectBuses(true);
             const graph = new AudioGraph(loop, 0);
             graph.immediate = true; 
             graph.build();
@@ -1269,6 +1278,9 @@ class ProjectManager {
             setTimeout(async () => {
                 try {
                     graph.cleanup();
+                    // Restore sharing before restarting playback so the live
+                    // graph can rejoin shared buses.
+                    this._suspendSharedEffectBuses(false);
                     if (wasPlaying && state.loops[id] && state.loops[id].audioBuffer === capturedBuffer) loop.play(); 
                     if(btn) btn.textContent = "SAVE";
 
@@ -1283,12 +1295,17 @@ class ProjectManager {
                         } catch (e) {
                             Log.error('ProjectManager', `Wet export decode failed for loop ${id+1}:`, e);
                             if(btn) btn.textContent = "SAVE";
-                        } finally { this._exporting = false; if (window.DroneSynth && typeof DroneSynth.setSharedReverbEnabled === 'function') DroneSynth.setSharedReverbEnabled(true); }
+                        } finally {
+                            this._exporting = false;
+                            this._suspendSharedEffectBuses(false);
+                            if (window.DroneSynth && typeof DroneSynth.setSharedReverbEnabled === 'function') DroneSynth.setSharedReverbEnabled(true);
+                        }
                     };
                     rec.stop();
                 } catch (e) {
                     Log.error('ProjectManager', `Wet export stop failed for loop ${id+1}:`, e);
                     try { graph.cleanup(); } catch(_) {}
+                    this._suspendSharedEffectBuses(false);
                     if(btn) btn.textContent = "SAVE";
                     this._exporting = false;
                 }
@@ -1311,9 +1328,10 @@ class ProjectManager {
             wetRec.ondataavailable = e => wetChunks.push(e.data);
 
             const wasPlaying = synth.state === 'playing' || synth.state === 'stopping';
-            // The wet stem must contain this drone's reverb, so suspend the
-            // shared bus and rebuild private reverbs before capture starts.
-            if (typeof DroneSynth.setSharedReverbEnabled === 'function') DroneSynth.setSharedReverbEnabled(false);
+            // The wet stem must contain this drone's full effect tail, so
+            // suspend all shared buses and rebuild private effects first.
+            if (typeof DroneSynth.setSharedEffectsEnabled === 'function') DroneSynth.setSharedEffectsEnabled(false);
+            else if (typeof DroneSynth.setSharedReverbEnabled === 'function') DroneSynth.setSharedReverbEnabled(false);
             dryRec.start(); wetRec.start();
             if (!wasPlaying) DroneSynth._startSynth(id);
             
@@ -1354,7 +1372,7 @@ class ProjectManager {
                 }
             }, dur * 1000);
         }
-        } catch (e) { this._exporting = false; throw e; }
+        } catch (e) { this._exporting = false; this._suspendSharedEffectBuses(false); throw e; }
     }
 
     /**

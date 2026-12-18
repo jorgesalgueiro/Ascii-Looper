@@ -77,6 +77,9 @@ class AudioEngine {
                 options.sampleRate = sampleRate;
             }
             
+            if (typeof SharedEffectBus !== 'undefined' && typeof SharedEffectBus.reset === 'function') {
+                SharedEffectBus.reset();
+            }
             state.audioContext = new (window.AudioContext || window.webkitAudioContext)(options);
             state.latencyCalibration = null;
 
@@ -288,6 +291,10 @@ class AudioEngine {
             if (state.audioContext) {
                 state.audioContext.close().catch(() => {});
                 state.audioContext = null;
+            }
+            if (typeof SharedEffectBus !== 'undefined' && typeof SharedEffectBus.reset === 'function') {
+                SharedEffectBus.reset();
+                SharedEffectBus.setSuspended(false);
             }
             if (window.NativeAudio && NativeAudio.active) {
                 NativeAudio.stop().catch(() => {});

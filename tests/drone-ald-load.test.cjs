@@ -166,7 +166,10 @@ test('a .ald chain takes an omitted effect out of the audio graph', async () => 
 
     assert.equal(synth.signalChain, 'QD');
     assert.ok(!synth.fxChain.nodes.reverb, 'the reverb the file leaves out must stop being built');
-    assert.ok(synth.fxChain.nodes.delay, 'the effects the file keeps must still be there');
+    // The kept delay may run privately (fxChain.nodes.delay) or on a shared
+    // preset-keyed bus (the last enabled shareable effect is shared).
+    assert.ok(synth.fxChain.nodes.delay || synth._sharedDelay,
+        'the effects the file keeps must still be there');
     assert.deepEqual(helperCalls, ['eq', 'delay'], 'the chain has to be rebuilt in the file\'s order');
     assert.equal(drone.helperGraph.loop.params.delay.mix, 0.2,
         'and rebuilt with the file\'s knob settings, not the ones already in use');

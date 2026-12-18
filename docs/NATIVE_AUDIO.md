@@ -1329,6 +1329,11 @@ Bugs and inefficiencies that amplified the problem, now fixed:
    duration/decay/damping/predelay differ.
    During master stem capture or a drone wet export, sharing is suspended and
    private reverbs are rebuilt so each stem is complete, then sharing resumes.
+   The same preset-keyed sharing now covers `machineReverb` and `delay` for
+   drones, and loops use it through `Modules/sharedEffects.js`
+   (`SharedEffectBus`). A bus is keyed by effect type plus DSP parameters and
+   sample rate, never by per-track mix/volume, so tracks with identical presets
+   share one processor while their faders, pans and sends stay independent.
 
 Practical guidance: at a 64-frame ASIO block the graph needs headroom. Reduce
 per-drone effects first (convolution reverb is the most expensive), then drone
