@@ -1088,7 +1088,7 @@ class HarmonyProcessor extends AudioWorkletProcessor {
         this.humTarget = new Float64Array(4);
         this.humNext = new Float64Array(4);
         this.hann = new Float32Array(1025);
-        for (let i = 0; i <= 1024; i++) this.hann[i] = 0.5 - 0.5 * Math.cos(Math.PI * i / 1024);
+        for (let i = 0; i <= 1024; i++) this.hann[i] = 0.5 - 0.5 * Math.cos(2 * Math.PI * i / 1024);
 
         this.dsr = sr * 0.5;
         this.TAU_MIN = Math.max(4, Math.round(this.dsr / 900));

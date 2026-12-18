@@ -618,9 +618,11 @@ test('sampler mute and solo fade every audible or queued gain immediately, not a
     sampler.play(12);
     const newGain = sampler.gain;
     audioContext.currentTime = 10.25;
+    const oldStart = oldGain.gain.events.length;
+    const newStart = newGain.gain.events.length;
     manager.toggleMute(sampler.id);
-    for (const gain of [oldGain, newGain]) {
-        assert.deepEqual(gain.gain.events, [
+    for (const [gain, start] of [[oldGain, oldStart], [newGain, newStart]]) {
+        assert.deepEqual(gain.gain.events.slice(start), [
             ['cancel', 10.25], ['set', 0.8, 10.25], ['linear', 0, 10.27]
         ]);
     }

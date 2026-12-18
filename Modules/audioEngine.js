@@ -582,14 +582,19 @@ class AudioEngine {
      */
     static createSimpleReverbIR(duration, decay, sampleRate) {
         if (!state.audioContext) return null;
-        duration = Math.max(0.1, duration); // Minimum 100ms to avoid degenerate buffer
-        const length = Math.max(1, Math.floor(sampleRate * duration));
-        const audioBuffer = state.audioContext.createBuffer(2, length, sampleRate);
+        const dur = Number(duration);
+        duration = Math.min(30, Math.max(0.1, Number.isFinite(dur) ? dur : 1.0)); // Guard NaN and runaway sizes
+        let sr = Number(sampleRate);
+        if (!Number.isFinite(sr) || sr <= 0) sr = Number(state.audioContext.sampleRate);
+        if (!Number.isFinite(sr) || sr <= 0) sr = 48000;
+        const length = Math.max(1, Math.floor(sr * duration));
+        const audioBuffer = state.audioContext.createBuffer(2, length, sr);
         // Exponential decay rate from the user 'decay' param. Tuned so the tail
         // stays lush/audible (rate too high front-loads all the energy and makes
         // the reverb sound thin/short). Higher decay = tighter/shorter tail, same
         // direction as the previous pow() envelope.
-        const rate = Math.max(1.5, (decay || 1) * 1.8);
+        const dec = Number(decay);
+        const rate = Math.max(1.5, (Number.isFinite(dec) ? dec : 1) * 1.8);
 
         for(let c=0; c<2; c++) {
             let maxPeak = 0;

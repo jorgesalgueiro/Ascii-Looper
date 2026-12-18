@@ -180,11 +180,13 @@ class SamplerTrack {
         this.stopTimeout = null;
         this.loadRequest = 0;
     }
+    static FADE_SECONDS = 0.010;
+
     play(time = 0) {
         if (!this.buffer || !state.audioContext) return;
         const now = state.audioContext.currentTime;
         const t = time > 0 ? time : now;
-        if (this.source) { try { this.source.stop(t); } catch(e) {} }
+        if (this.source) this._releaseSource(this.source, t, now);
         // Clear any pending timeouts from the old source to prevent state corruption
         if (this.startTimeout) { clearTimeout(this.startTimeout); this.startTimeout = null; }
         if (this.stopTimeout) { clearTimeout(this.stopTimeout); this.stopTimeout = null; }
@@ -202,8 +204,9 @@ class SamplerTrack {
         const safeSpeed = (Number.isFinite(this.speed) && this.speed > 0) ? this.speed : 1.0;
         source.playbackRate.value = safeSpeed;
         source.loop = this.isLooping;
-        gain.gain.value = (this.muted || this.isMutedBySolo) ? 0 : this.volume;
+        this._fadeInVoice(gain, (this.muted || this.isMutedBySolo) ? 0 : this.volume, t);
         panNode.pan.value = (this.pan / 5.0) - 1.0;
+        source._samplerStartTime = t;
 
         source.onended = () => {
             this.activeSources.delete(source);
@@ -237,13 +240,75 @@ class SamplerTrack {
         this.startTime = t;
         this.state = t > now + 0.001 ? 'armed' : 'playing';
     }
+
+    /**
+     * Gentle attack so a voice starting at full level does not click. Falls
+     * back to setting the value directly when AudioParam automation is absent.
+     */
+    _fadeInVoice(gain, target, time) {
+        const param = gain && gain.gain;
+        if (!param) return;
+        param.value = target;
+        if (typeof param.setValueAtTime === 'function' && typeof param.linearRampToValueAtTime === 'function') {
+            try {
+                param.setValueAtTime(0, time);
+                param.linearRampToValueAtTime(target, time + SamplerTrack.FADE_SECONDS);
+            } catch (e) {}
+        }
+    }
+
+    /**
+     * Stops a sampler voice with a short fade-out so the waveform never cuts
+     * mid-cycle. Scheduled stops keep the requested grid time by fading over
+     * the preceding 10 ms; immediate stops add only a 10 ms fade tail. Voices
+     * that never get to sound before the stop time are cut directly.
+     */
+    _releaseSource(source, requestTime, now) {
+        if (!source) return;
+        const FADE = SamplerTrack.FADE_SECONDS;
+        const startTime = Number.isFinite(source._samplerStartTime) ? source._samplerStartTime : this.startTime;
+        const gain = this.activeGains ? this.activeGains.get(source) : null;
+        const param = gain && gain.gain ? gain.gain : null;
+        const canFade = param &&
+            typeof param.cancelScheduledValues === 'function' &&
+            typeof param.setValueAtTime === 'function' &&
+            typeof param.linearRampToValueAtTime === 'function';
+
+        let stopAt = requestTime;
+        let fadeStart = null;
+        if (canFade && !(requestTime <= startTime + 1e-6)) {
+            if (requestTime > now + FADE) {
+                fadeStart = requestTime - FADE;
+                stopAt = requestTime;
+            } else {
+                fadeStart = now;
+                stopAt = now + FADE;
+            }
+        }
+
+        const existing = source._samplerStopAt;
+        if (typeof existing === 'number' && stopAt >= existing - 1e-9) return;
+
+        if (fadeStart !== null) {
+            try {
+                AudioEngine.scheduledFade(gain, 0, fadeStart, FADE * 1000);
+            } catch (e) {
+                stopAt = requestTime;
+            }
+        }
+        try {
+            source.stop(stopAt);
+            source._samplerStopAt = stopAt;
+        } catch (e) {}
+    }
+
     stop(time = 0) {
         const now = state.audioContext ? state.audioContext.currentTime : 0;
         const t = time > 0 ? time : now;
         if (this.startTimeout) { clearTimeout(this.startTimeout); this.startTimeout = null; }
         if (this.stopTimeout) { clearTimeout(this.stopTimeout); this.stopTimeout = null; }
         this.activeSources.forEach(source => {
-            try { source.stop(t); } catch(e) {}
+            this._releaseSource(source, t, now);
         });
         this.state = t > now + 0.001 ? 'stopping' : 'stopped';
     }
@@ -3062,18 +3127,37 @@ class LoopManager {
      * Converts raw worklet chunks (array of array of Float32Arrays) to AudioBuffer
      */
     static createBufferFromChunks(chunks, sampleRate) {
-        if (!chunks || chunks.length === 0 || !chunks[0] || chunks[0].length === 0) return null;
-        const numChannels = chunks[0].length;
-        const numFrames = chunks.reduce((acc, val) => acc + val[0].length, 0);
+        if (!Array.isArray(chunks) || chunks.length === 0) return null;
+        // Measure each chunk's frame span across all channels so a chunk with a
+        // missing or shorter channel still occupies its real duration and every
+        // channel stays sample-aligned with the others.
+        let numChannels = 0;
+        let numFrames = 0;
+        const spans = new Array(chunks.length);
+        for (let i = 0; i < chunks.length; i++) {
+            const chunk = chunks[i];
+            let span = 0;
+            if (chunk && chunk.length) {
+                if (chunk.length > numChannels) numChannels = chunk.length;
+                for (let ch = 0; ch < chunk.length; ch++) {
+                    const data = chunk[ch];
+                    if (data && data.length > span) span = data.length;
+                }
+            }
+            spans[i] = span;
+            numFrames += span;
+        }
+        if (numChannels === 0 || numFrames === 0) return null;
         const buffer = state.audioContext.createBuffer(numChannels, numFrames, sampleRate);
-        
+
         for (let ch = 0; ch < numChannels; ch++) {
             const channelData = buffer.getChannelData(ch);
             let offset = 0;
             for (let i = 0; i < chunks.length; i++) {
-                if (!chunks[i][ch]) continue;
-                channelData.set(chunks[i][ch], offset);
-                offset += chunks[i][ch].length;
+                const chunk = chunks[i];
+                const data = chunk && chunk[ch];
+                if (data && data.length) channelData.set(data, offset);
+                offset += spans[i];
             }
         }
         return buffer;
