@@ -6,7 +6,7 @@ const vm = require('node:vm');
 
 // Drives the real MetronomeScheduler against a virtual clock so a beat flash and
 // its 100ms fade-back can be stepped deterministically.
-function loadScheduler({ bpm = 240, masterStartTime = 0 } = {}) {
+function loadScheduler({ bpm = 240, masterStartTime = 0, audioState = 'running', resume = async () => true } = {}) {
     const timers = [];
     let clock = 0;          // virtual wall clock, in milliseconds
     let nextId = 1;
@@ -14,7 +14,7 @@ function loadScheduler({ bpm = 240, masterStartTime = 0 } = {}) {
     const state = {
         bpm,
         masterStartTime,
-        audioContext: { currentTime: 0, state: 'running', destination: {}, sampleRate: 48000 },
+        audioContext: { currentTime: 0, state: audioState, destination: {}, sampleRate: 48000 },
         timeSig: { num: 4, den: 4 },
         metronome: { enabled: false, isPlaying: false, volume: 0.5 }
     };
@@ -35,7 +35,7 @@ function loadScheduler({ bpm = 240, masterStartTime = 0 } = {}) {
         state,
         document,
         I18n: { t: key => key },
-        AudioEngine: { resume: async () => {} },
+        AudioEngine: { resume },
         Log: { warn() {}, debug() {}, error() {}, info() {} },
         setTimeout: (fn, ms) => {
             const timer = { id: nextId, fn, due: clock + (ms || 0), cancelled: false };
@@ -124,4 +124,23 @@ test('a running metronome keeps pulsing on every beat', () => {
     assert.ok(flashes >= 5 && flashes <= 7,
         `the beat indicator must keep pulsing while the metronome plays (saw ${flashes} flashes in 3 s)`);
     assert.equal(btn.style.color, '#0f0', 'a playing metronome keeps its green ON label');
+});
+
+test('turning the metronome off while resume is pending cannot start it', async () => {
+    let resolveResume;
+    const resumePromise = new Promise(resolve => { resolveResume = resolve; });
+    const { MetronomeScheduler, state } = loadScheduler({
+        audioState: 'suspended',
+        resume: () => resumePromise,
+    });
+
+    MetronomeScheduler.toggle();   // ON, but the context is suspended
+    MetronomeScheduler.toggle();   // OFF before the resume settles
+    resolveResume(true);
+    await resumePromise;
+    await Promise.resolve();
+
+    assert.equal(state.metronome.enabled, false);
+    assert.equal(state.metronome.isPlaying, false,
+        'a stale resume must not restart a metronome the user turned off');
 });

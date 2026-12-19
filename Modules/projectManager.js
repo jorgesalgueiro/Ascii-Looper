@@ -568,7 +568,7 @@ class ProjectManager {
      * project's `.alp`) and forget any previously used project folder.
      */
     static async loadSingleFile(file) {
-        if (!file || this._loading) return;
+        if (!file || this._loading || this._saving) return;
         // Loading a single file must not silently route later exports into a
         // previously used project folder.
         this._clearProjectFolder();
@@ -613,6 +613,12 @@ class ProjectManager {
      */
     static async loadDialog() {
         if (this._loading) return;
+        // A save assembles its file from live state across awaits; loading now
+        // would mix the old project's media with the new project's settings.
+        if (this._saving) {
+            Log.warn('ProjectManager', 'Save in progress, ignoring load.');
+            return;
+        }
         if (!this.folderApiAvailable) {
             const input = document.getElementById('loadFile');
             if (input) input.click();
@@ -677,8 +683,8 @@ class ProjectManager {
     }
 
     static async loadFile(file) {
-        if (this._loading) {
-            Log.warn('ProjectManager', 'Load already in progress, ignoring.');
+        if (this._loading || this._saving) {
+            Log.warn('ProjectManager', 'Load already in progress or a save is running, ignoring.');
             return;
         }
         this._loading = true;
@@ -770,7 +776,11 @@ class ProjectManager {
             const loadedSig = (data.timeSig && typeof data.timeSig === 'object') ? data.timeSig : {};
             const safeNum = ProjectManager._clampInt(loadedSig.num, 1, 32, 4);
             const safeDen = ProjectManager._clampInt(loadedSig.den, 1, 32, 4);
-            const safeBpm = ProjectManager._clampInt(data.bpm, 10, 999, 120);
+            const safeBpmRaw = (data.bpm === null || data.bpm === undefined || data.bpm === '')
+                ? NaN : Number(data.bpm);
+            // Tempo is fractional (the sync engine reads it with parseFloat),
+            // so clamp it as a number instead of rounding it to an integer.
+            const safeBpm = Number.isFinite(safeBpmRaw) ? Math.max(10, Math.min(999, safeBpmRaw)) : 120;
             const safeBars = ProjectManager._clampInt(data.bars, 1, 64, 2);
             if(document.getElementById('bpmInput')) document.getElementById('bpmInput').value = safeBpm;
             if(document.getElementById('timeSigNum')) document.getElementById('timeSigNum').value = safeNum;

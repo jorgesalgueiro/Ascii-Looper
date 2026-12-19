@@ -143,6 +143,9 @@ class RenderBudget {
 
     static update(load, now) {
         const t = this._now(now);
+        // A missing sample must not read as 0 % load: Number(null) is 0, which
+        // would start the restore timer during a stats gap.
+        if (load === null || load === undefined) return this.level;
         const value = Number(load);
         if (!Number.isFinite(value)) return this.level;
         const effective = (t < this._underrunUntil) ? Math.max(value, this.HIGH) : value;

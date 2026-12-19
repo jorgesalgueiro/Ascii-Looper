@@ -792,6 +792,10 @@ class SampleLab {
     static _recDisconnectTimer = null;
 
     static init() {
+        // A restart (AUDIO SETUP) can leave a take marked as recording with a
+        // recorder bound to the closed AudioContext. Discard it before binding
+        // the new context, otherwise the lab stays locked in "recording".
+        if (this.isRecording || this.recorder) this.cancelPendingCapture();
         this.canvas = document.getElementById('labCanvas');
         this._ctx = this.canvas ? this.canvas.getContext('2d') : null;
         this._dragging = false;

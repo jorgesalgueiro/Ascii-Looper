@@ -890,6 +890,10 @@ class SyncManager {
  * It connects DIRECTLY to destination to avoid being recorded.
  */
 class MetronomeScheduler {
+    // Identifies the latest toggle so an async resume cannot start the
+    // metronome after the user already turned it off again.
+    static _toggleRequest = 0;
+
     static init() {
         if (this.node) {
             try { this.node.disconnect(); } catch(e) {}
@@ -920,9 +924,13 @@ class MetronomeScheduler {
         if (state.metronome.enabled) {
             // Check if audio context is running
             if (state.audioContext && state.audioContext.state === 'suspended') {
+                const request = ++this._toggleRequest;
                 AudioEngine.resume().then((ok) => {
-                    if (ok) this.start();
-                    else {
+                    // A newer toggle (usually OFF) wins over this stale resume.
+                    if (request !== this._toggleRequest) return;
+                    if (ok) {
+                        if (state.metronome.enabled) this.start();
+                    } else {
                         // Resume failed — revert UI
                         state.metronome.enabled = false;
                         if (btn) {

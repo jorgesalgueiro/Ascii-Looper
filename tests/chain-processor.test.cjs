@@ -496,3 +496,57 @@ test('oversampling stays transparent for DC and in-band tones', () => {
     const expected = 0.5 / Math.SQRT2;
     assert.ok(Math.abs(rms - expected) / expected < 0.02, `in-band RMS ${rms} vs ${expected}`);
 });
+
+test('randomized stage configurations never produce non-finite output', () => {
+    const Processor = chainProcessorAt(48000);
+    let seed = 1234567;
+    const rnd = () => ((seed = (seed * 1664525 + 1013904223) >>> 0) / 4294967296);
+    for (let config = 0; config < 40; config++) {
+        const stages = [];
+        const count = 1 + (config % 3);
+        for (let s = 0; s < count; s++) {
+            if (rnd() < 0.5) {
+                const table = new Float32Array(4097);
+                const k = 0.5 + rnd() * 50;
+                for (let i = 0; i < table.length; i++) {
+                    const x = i * 2 / 4096 - 1;
+                    table[i] = Math.tanh(k * x) * (rnd() < 0.2 ? 1.5 : 1);
+                }
+                stages.push({
+                    type: 'drive',
+                    preGain: 0.1 + rnd() * 60,
+                    tone: 10 + rnd() * 30000,
+                    volume: rnd() * 4,
+                    mix: rnd(),
+                    table,
+                });
+            } else {
+                stages.push({
+                    type: 'delay',
+                    time: rnd() * 0.05,
+                    feedback: 0.9,
+                    damp: 10 + rnd() * 30000,
+                    mix: rnd(),
+                });
+            }
+        }
+        const processor = makeProcessor(Processor, stages);
+        for (let block = 0; block < 60; block++) {
+            const data = new Float32Array(128);
+            for (let i = 0; i < 128; i++) {
+                data[i] = Math.sin((block * 128 + i) * (0.01 + rnd() * 0.5)) * (rnd() < 0.01 ? 4 : 1);
+            }
+            const out = runBlock(processor, [data]);
+            for (let i = 0; i < 128; i++) {
+                assert.ok(Number.isFinite(out[0][i]), `config ${config} block ${block} sample ${i}`);
+            }
+            if (block % 7 === 0) {
+                processor._onMessage({
+                    type: 'param', stage: 0,
+                    param: stages[0].type === 'drive' ? 'tone' : 'time',
+                    value: rnd() * (stages[0].type === 'drive' ? 30000 : 0.05),
+                });
+            }
+        }
+    }
+});
