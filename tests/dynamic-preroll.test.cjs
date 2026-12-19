@@ -70,12 +70,11 @@ test('pre-roll starts the take on the target sample and records forward', () => 
     render(processor, context);
 
     assert.equal(processor._startFrame, 1000, 'live recording starts at the tap');
-    assert.equal(processor._chunks.length, 2, 'pre-roll chunk + first live chunk');
-    assert.equal(processor._chunks[0][0].length, 350, 'frames 650..999 are rolled in');
-    assert.ok(Math.abs(processor._chunks[0][0][0] - 0.650) < 1e-6, 'pre-roll starts at the target sample');
-    assert.ok(Math.abs(processor._chunks[0][0][349] - 0.999) < 1e-6, 'pre-roll ends right before the tap');
-    assert.equal(processor._chunks[1][0].length, 100, 'the current block is recorded once');
-    assert.ok(Math.abs(processor._chunks[1][0][0] - 1.0) < 1e-6, 'live audio continues without a gap');
+    assert.equal(processor._captureFrames, 450, 'pre-roll + first live block');
+    assert.ok(Math.abs(processor._capture[0][0] - 0.650) < 1e-6, 'pre-roll starts at the target sample');
+    assert.ok(Math.abs(processor._capture[0][349] - 0.999) < 1e-6, 'pre-roll ends right before the tap');
+    assert.ok(Math.abs(processor._capture[0][350] - 1.0) < 1e-6, 'live audio continues without a gap');
+    assert.ok(Math.abs(processor._capture[0][449] - 1.099) < 1e-6, 'the current block is recorded once');
 
     send(processor, { command: 'stop' });
     const recorded = messages.find((m) => m.event === 'recorded');
@@ -96,8 +95,11 @@ test('pre-roll target older than the ring is clamped to the available history', 
     });
     render(processor, context);
 
-    // Capacity is 500 samples, so the take cannot reach frame 100.
-    assert.equal(processor._chunks[0][0].length, 500);
+    // Capacity is 500 samples, so the take cannot reach frame 100: the
+    // pre-roll starts at the oldest retained frame (500), then the live block.
+    assert.equal(processor._captureFrames, 600);
+    assert.ok(Math.abs(processor._capture[0][0] - 0.500) < 1e-6, 'clamped to the available history');
+    assert.ok(Math.abs(processor._capture[0][499] - 0.999) < 1e-6);
 });
 
 test('re-arming keeps the ring allocation and clears the history', () => {
@@ -128,10 +130,10 @@ test('promotion does not double-record the quantum where the tap lands', () => {
     render(processor, context, 100);
     render(processor, context, 100);
 
-    const total = processor._chunks.reduce((sum, chunk) => sum + chunk[0].length, 0);
+    const total = processor._captureFrames;
     // 300 samples of pre-roll + the two blocks after promotion.
     assert.equal(total, 500);
-    const flat = processor._chunks.flatMap((chunk) => Array.from(chunk[0]));
+    const flat = Array.from(processor._capture[0].subarray(0, processor._captureFrames));
     for (let i = 1; i < flat.length; i += 1) {
         assert.ok(Math.abs((flat[i] - flat[i - 1]) - 0.001) < 1e-6, 'no duplicated or dropped block');
     }

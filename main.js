@@ -3441,12 +3441,17 @@ class InputManager {
 
         // 2. Add Source Picker + Buttons (Below inputs)
         const addRow = document.createElement('div');
-        addRow.style.cssText = 'display:flex; gap:4px; margin-top:5px; align-items:center;';
+        // Column layout: the source picker and + ADD INPUT stay on one line,
+        // and APP/SYS sits below it (it used to be pushed off screen when the
+        // panel was narrow).
+        addRow.style.cssText = 'display:flex; flex-direction:column; gap:4px; margin-top:5px; align-items:stretch;';
         const nativeMode = !!(window.NativeAudio && NativeAudio.active);
         addRow.innerHTML = `
-            <select id="newInputDevice" style="flex:1; min-width:0; height:24px; font-size:9px;" aria-label="New input source"></select>
-            <button onclick="InputManager.addSelectedInput('mic')" class="std-btn small btn-cyan" style="flex:0 0 auto;">+ ADD INPUT</button>
-            ${nativeMode ? '' : `<button onclick="InputManager.addInputTrack(null, 'system')" class="std-btn small btn-purple" style="flex:0 0 auto;">+ APP/SYS</button>`}
+            <div style="display:flex; gap:4px; align-items:center; min-width:0;">
+                <select id="newInputDevice" style="flex:1; min-width:0; height:24px; font-size:9px;" aria-label="New input source"></select>
+                <button onclick="InputManager.addSelectedInput('mic')" class="std-btn small btn-cyan" style="flex:0 0 auto;">+ ADD INPUT</button>
+            </div>
+            ${nativeMode ? '' : `<button onclick="InputManager.addInputTrack(null, 'system')" class="std-btn small btn-purple" style="width:100%;">+ APP/SYS</button>`}
         `;
         container.appendChild(addRow);
 

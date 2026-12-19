@@ -14,7 +14,10 @@ class RecorderProcessor extends AudioWorkletProcessor {
     constructor() {
         super();
         this._recording = false;
-        this._chunks = [];
+        // Growable per-channel capture. One allocation per doubling instead
+        // of one Float32Array per channel per render quantum on the audio thread.
+        this._capture = [];
+        this._captureFrames = 0;
         this._startFrame = -1;
         // Pre-buffer (ring buffer) for dynamic sync
         this._preBuffering = false;
@@ -28,6 +31,41 @@ class RecorderProcessor extends AudioWorkletProcessor {
         this._pendingSnapSamples = 0;
         this.port.onmessage = this.handleMessage.bind(this);
     }
+    _ensureCapture(channels, frames) {
+        const need = this._captureFrames + frames;
+        for (let c = 0; c < channels; c++) {
+            const buf = this._capture[c];
+            if (buf && buf.length >= need) continue;
+            const size = Math.max(need, buf ? buf.length * 2 : 16384);
+            const next = new Float32Array(size);
+            if (buf) next.set(buf.subarray(0, this._captureFrames));
+            this._capture[c] = next;
+        }
+    }
+
+    _appendCapture(input, frames) {
+        const channels = input.length;
+        this._ensureCapture(channels, frames);
+        for (let c = 0; c < channels; c++) {
+            const src = input[c];
+            if (src && src.length) this._capture[c].set(src, this._captureFrames);
+        }
+        this._captureFrames += frames;
+    }
+
+    _takeCapture() {
+        if (!this._capture.length || this._captureFrames <= 0) {
+            this._capture = [];
+            this._captureFrames = 0;
+            return [];
+        }
+        // Copy exactly the recorded span once, off the hot path (stop).
+        const chunk = this._capture.map(buf => buf.slice(0, this._captureFrames));
+        this._capture = [];
+        this._captureFrames = 0;
+        return [chunk];
+    }
+
     process(inputs, outputs) {
         const input = inputs[0];
         const output = outputs[0];
@@ -43,7 +81,8 @@ class RecorderProcessor extends AudioWorkletProcessor {
                 const targetSample = Math.round(this._pendingTargetTime * sampleRate);
                 snapSamples = Math.max(0, currentFrame - targetSample);
             }
-            this._chunks = [];
+            this._capture = [];
+            this._captureFrames = 0;
             this._startFrame = -1;
             if (this._preBuffering && this._ringBuf && snapSamples > 0) {
                 const take = Math.min(snapSamples, this._ringWritten, this._ringCapacity);
@@ -58,7 +97,7 @@ class RecorderProcessor extends AudioWorkletProcessor {
                         }
                         chunkChannels.push(slice);
                     }
-                    this._chunks.push(chunkChannels);
+                    this._appendCapture(chunkChannels, take);
                 }
             }
             this._recording = true;
@@ -79,18 +118,12 @@ class RecorderProcessor extends AudioWorkletProcessor {
 
         if (this._recording && input && input[0] && input[0].length > 0) {
             if (this._startFrame < 0) this._startFrame = currentFrame;
-            const channels = [];
             let hasSignal = false;
             for (let c = 0; c < input.length; c++) {
-                // Optimization: Only push if channel exists.
-                // Note: We slice to copy the Float32Array to avoid buffer detachment issues.
-                if(input[c] && input[c].length > 0) {
-                    channels.push(input[c].slice());
-                    hasSignal = true;
-                }
+                if (input[c] && input[c].length > 0) { hasSignal = true; break; }
             }
             // Prevent pushing empty frames effectively
-            if (hasSignal) this._chunks.push(channels);
+            if (hasSignal) this._appendCapture(input, input[0].length);
         }
         return true;
     }
@@ -98,14 +131,14 @@ class RecorderProcessor extends AudioWorkletProcessor {
         const cmd = event.data.command;
         if (cmd === 'start') {
             this._recording = true;
-            this._chunks = [];
+            this._capture = [];
+            this._captureFrames = 0;
             this._startFrame = -1;
             this._pendingPromote = false;
         } else if (cmd === 'stop') {
             this._recording = false;
             this._pendingPromote = false;
-            this.port.postMessage({ event: 'recorded', chunks: this._chunks, startFrame: this._startFrame });
-            this._chunks = [];
+            this.port.postMessage({ event: 'recorded', chunks: this._takeCapture(), startFrame: this._startFrame });
         } else if (cmd === 'startPreBuffer') {
             // Allocate (or keep) ring buffer for pre-buffering. Reusing the
             // existing allocation avoids a multi-megabyte allocation on the
