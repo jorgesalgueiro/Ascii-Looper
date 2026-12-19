@@ -282,7 +282,7 @@ registerProcessor('native-source-processor', NativeSourceProcessor);
                     this._stats = await this.invoke('get_stats');
                     if (typeof RenderBudget !== 'undefined' && RenderBudget) {
                         RenderBudget.reportUnderruns((this._stats && this._stats.underruns) || 0);
-                        if (Number.isFinite(this.renderLoad)) RenderBudget.update(this.renderLoad);
+                        RenderBudget.reportKeepUp(this.renderLoad);
                     }
                     this._updateStatus();
                     window.dispatchEvent(new CustomEvent('native-audio-stats', { detail: this._stats }));

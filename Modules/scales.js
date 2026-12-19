@@ -284,7 +284,7 @@ class SyncManager {
         };
 
         state.loops.forEach((loop, index) => {
-            if (loop.graph && loop.graph.nodes.effects) updateTimeBasedFX(loop.graph.nodes.effects, loop.params);
+            if (loop.graph && loop.graph.nodes && loop.graph.nodes.effects) updateTimeBasedFX(loop.graph.nodes.effects, loop.params);
             // A shared synced delay lives on a preset-keyed bus keyed by its
             // resolved delay time, so a tempo change must re-acquire it. A
             // consolidated delay stage can simply be retimed over its port.

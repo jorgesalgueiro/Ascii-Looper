@@ -109,6 +109,20 @@ class RenderBudget {
         this._underrunUntil = t + this.HOLD_HIGH_MS;
     }
 
+    // The native sink's keep-up ratio is NOT a utilization fraction: 1.0 means
+    // it produced exactly real time (healthy), and below 1 the output ring is
+    // draining. Feeding it to update() raw would read a perfect session as
+    // overload, so map it explicitly: only a sustained slip below real time
+    // counts as pressure.
+    static KEEPUP_ALERT = 0.98;
+
+    static reportKeepUp(ratio, now) {
+        if (ratio === null || ratio === undefined) return this.level;
+        const value = Number(ratio);
+        if (!Number.isFinite(value)) return this.level;
+        return this.update(value < this.KEEPUP_ALERT ? this.HIGH : this.LOW, now);
+    }
+
     static attachMonitor(context, sourceNode) {
         if (!context || !sourceNode || typeof AudioWorkletNode === 'undefined') return null;
         this.detachMonitor();

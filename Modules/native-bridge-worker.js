@@ -97,7 +97,10 @@ class SourcePipe {
         this.integral = 0;
         this.started = false;
         this.droppedFrames = 0;
-        this.ring.clear();
+        // The ring counters are shared with the running source worklet. Zeroing
+        // them from the worker can land between the worklet's load and store,
+        // leaving READ > WRITE (a ~2^32-frame backlog that never drains). The
+        // worklet is the consumer: any stale audio drains normally.
     }
 
     push(source, sourceChannels, frames) {
@@ -151,7 +154,11 @@ class SourcePipe {
     }
 
     pump() {
-        const target = SourcePipe.targetFrames();
+        // Never size the jitter target beyond the ring: at 176.4/192 kHz the
+        // 24 ms target (4352/4608 frames) exceeds the 4096-frame capacity, so
+        // the ring would never reach it, never mark itself started, and sit
+        // full while the pre-SAB queue dropped the oldest input.
+        const target = Math.min(SourcePipe.targetFrames(), this.ring.frames - SOURCE_QUANTUM);
         const fill = this.ring.availableFrames();
         Atomics.store(this.ring.header, NativeSABRing.FILL, fill);
         if (!this.started) {
@@ -311,7 +318,9 @@ function connect() {
     ws.onopen = () => {
         state.wsOpen = true;
         state.incoming.length = 0;
-        if (state.sinkRing) state.sinkRing.clear();
+        // Do not clear the ring counters here: the sink/source worklets are
+        // still running and a concurrent store would corrupt READ/WRITE.
+        // Resetting only the worker-side pipe state is enough for a reconnect.
         for (const pipe of state.sources.values()) pipe.clear();
         post({ type: 'status', state: 'open' });
     };

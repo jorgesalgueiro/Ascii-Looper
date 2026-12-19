@@ -170,3 +170,26 @@ test('the render monitor attaches to the master tap and detaches cleanly', () =>
     assert.equal(Budget._monitor, null);
     assert.equal(created[0].port.onmessage, null);
 });
+
+test('the native keep-up ratio only sheds quality when it slips below real time', () => {
+    const Budget = load();
+    // 1.0 is the healthy steady state (produced == consumed), not 100 % load.
+    for (let t = 0; t <= 30000; t += 500) Budget.reportKeepUp(1.0, t);
+    assert.equal(Budget.level, 0, 'a healthy native session must not shed quality');
+
+    Budget.reportKeepUp(0.90, 30000);
+    Budget.reportKeepUp(0.90, 32000);
+    assert.equal(Budget.level, 1, 'a sustained slip below real time is pressure');
+
+    Budget.reportKeepUp(1.0, 33000);
+    Budget.reportKeepUp(1.0, 38000);
+    assert.equal(Budget.level, 0, 'full quality returns once the ratio recovers');
+});
+
+test('a missing keep-up ratio is ignored', () => {
+    const Budget = load();
+    Budget.reportKeepUp(null, 0);
+    Budget.reportKeepUp(undefined, 1000);
+    Budget.reportKeepUp(NaN, 2000);
+    assert.equal(Budget.level, 0);
+});

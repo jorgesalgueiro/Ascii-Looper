@@ -6,7 +6,7 @@
 // MODULE 1: CONSTANTS & GLOBALS
 // =============================================
 
-const VERSION = "v0.76.23"; // Version aligned with blueprint
+const VERSION = "v0.76.24"; // Version aligned with blueprint
 let MAX_LOOPS = 10;
 const SAMPLER_HOTKEYS = ['a', 's', 'd', 'f', 'g', 'h', 'j', 'k', 'l', 'ç']; // Specific to Sampler Tracks
 const AUDIO_FORMATS= {
@@ -840,8 +840,11 @@ class App {
             
             // Fade In Master Volume (Smooth Start)
             if (state.masterGain) {
+                // The master mix fader survives restarts and project loads;
+                // fading to a hard 1.0 would silently override it.
+                const target = Number.isFinite(state.masterMixVolume) ? state.masterMixVolume : 1.0;
                 state.masterGain.gain.setValueAtTime(0, state.audioContext.currentTime);
-                AudioEngine.scheduledFade(state.masterGain, 1.0, state.audioContext.currentTime, 500);
+                AudioEngine.scheduledFade(state.masterGain, target, state.audioContext.currentTime, 500);
             }
 
             // Render UI elements
@@ -1692,6 +1695,9 @@ class App {
 
         // Allow browser shortcuts (Ctrl+R, Ctrl+S, etc) to pass through
         if (event.ctrlKey || event.metaKey || event.altKey) return;
+        // Ignore OS key auto-repeat before the global hotkeys below: holding R
+        // used to toggle master recording over and over.
+        if (event.repeat) return;
 
         // --- GLOBAL HOTKEY: SPACEBAR (STOP ALL) ---
         // Only trigger Panic if Space is NOT mapped to a loop/drone
@@ -1736,6 +1742,8 @@ class App {
             }
             return;
         }
+
+        if (event.repeat) return; // Ignore key repeats
 
         if (event.repeat) return; // Ignore key repeats
 
@@ -2767,6 +2775,11 @@ class InputManager {
         if (!input) return;
 
         this.stopChannelDetect(input);
+        // The native bridge keeps a per-source wrapper and ring; without this
+        // the worker keeps fanning device PCM into a dead track's ring.
+        if (window.NativeAudio && typeof NativeAudio.releaseSource === 'function' && input.source) {
+            try { NativeAudio.releaseSource(input.source); } catch (e) {}
+        }
         if (input.stream) input.stream.getTracks().forEach(track => track.stop());
         for (const node of [input.source, input.gain, input.panNode, input.analyser, input.splitter]) {
             try { if (node) node.disconnect(); } catch(e) {}
@@ -3319,13 +3332,16 @@ class InputManager {
         
         try {
              const devices = await navigator.mediaDevices.enumerateDevices();
+             // The input may have been removed while enumeration was pending;
+             // `input` is the track this select was built for.
+             if (state.inputs[id] !== input) return;
              const inputDevices = devices.filter(d => d.kind === 'audioinput');
              sel.innerHTML = '';
              inputDevices.forEach((d, i) => {
                  const opt = document.createElement('option');
                  opt.value = d.deviceId;
                  opt.textContent = d.label || `Input ${i+1}`;
-                 if (state.inputs[id].deviceId === d.deviceId) opt.selected = true;
+                 if (input.deviceId === d.deviceId) opt.selected = true;
                  sel.appendChild(opt);
              });
         } catch(e) {

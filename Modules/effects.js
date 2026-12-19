@@ -381,7 +381,9 @@ class DuskProcessor extends AudioWorkletProcessor {
         const spawnChance = (0.0005 * (44100 / getWorkletSampleRate())) / (grainSize + 0.1);
 
         const sr = getWorkletSampleRate(); 
-        const avgDelay = 1500; 
+        // The delay lines are sized in samples for the device rate, so the
+        // average delay must scale too or the decay time changes per device.
+        const avgDelay = 1500 * (sr / 48000); 
         const feedback = Math.pow(0.001, avgDelay / (verbTime * (sr * 0.001))); 
         const shim = shimmerAmt * 0.12;
         const doGrains = grainMix > 0.001;
@@ -3234,14 +3236,18 @@ class EffectManager {
         }
 
         // Delay time changes units with its tempo-sync switch: seconds when
-        // free-running, beats when locked to the project tempo.
-        if (effectType === 'delay' && param === 'sync' && targetParams.delay &&
-            !!value !== !!previousValue) {
-            this.convertDelaySyncTime(targetParams.delay, !!value, state.bpm);
-        }
-        if (effectType === 'arpDelay' && param === 'sync' && targetParams.arpDelay &&
-            !!value !== !!previousValue) {
-            this.convertArpDelaySyncTime(targetParams.arpDelay, !!value, state.bpm);
+        // free-running, beats when locked to the project tempo. A preset is a
+        // complete stored parameter state, so applying it must not convert the
+        // units: the batch writes sync and time verbatim.
+        if (!this.isBatchUpdating) {
+            if (effectType === 'delay' && param === 'sync' && targetParams.delay &&
+                !!value !== !!previousValue) {
+                this.convertDelaySyncTime(targetParams.delay, !!value, state.bpm);
+            }
+            if (effectType === 'arpDelay' && param === 'sync' && targetParams.arpDelay &&
+                !!value !== !!previousValue) {
+                this.convertArpDelaySyncTime(targetParams.arpDelay, !!value, state.bpm);
+            }
         }
 
         // Clear preset name if manual change detected (switches to Custom)

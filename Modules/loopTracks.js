@@ -897,7 +897,10 @@ class AudioGraph {
             startOffset = ((masterElapsed * safeRate) - shift) % dur;
             if (startOffset < 0) startOffset += dur;
         } else {
-            startOffset = loopRef.startDelay * loopRef.duration;
+            // An immediate graph (wet bounce/export) must start at the top of
+            // the loop: applying the Phase Shift offset there would drop the
+            // loop head and leave only effect tail at the end of the file.
+            startOffset = this.immediate ? 0 : loopRef.startDelay * loopRef.duration;
         }
         
         this.startOffset = startOffset;
@@ -2684,6 +2687,15 @@ class Loop {
             // Fallthrough to play logic
         }
         if (this.state === 'playing') return;
+        // A take in progress owns the graph and the loop recorder. Starting
+        // playback now would flip the state while the pending start timer
+        // still waits for 'armed', orphaning the recorder, or overwrite an
+        // overdub graph without cleaning it up.
+        if (this.state === 'armed' || this.state === 'recording' ||
+            this.state === 'overdubbing' || this.state === 'substituting' ||
+            this.state === 'multiplying') {
+            return;
+        }
 
         const request = ++this.playRequest;
         const generation = LoopManager.transportGeneration;
@@ -3676,7 +3688,7 @@ class LoopManager {
             }
             
             const targetStartTime = AudioEngine.currentTime + offset;
-            loop.graph = { startTime: targetStartTime }; 
+            loop.graph = { startTime: targetStartTime, nodes: { effects: {} } }; 
             loop.state = 'armed';
             
             if (state.loopRecorder) state.loopRecorder.port.postMessage({ command: 'start' });
@@ -3704,7 +3716,7 @@ class LoopManager {
             loop.state = 'recording';
             state.loopRecorder.port.postMessage({ command: 'start' });
             state.recordingActualStartTime = AudioEngine.currentTime;
-            loop.graph = { startTime: state.recordingActualStartTime };
+            loop.graph = { startTime: state.recordingActualStartTime, nodes: { effects: {} } };
         }
         
         UIManager.updateLoop(loopId);

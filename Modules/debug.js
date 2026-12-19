@@ -27,6 +27,7 @@ class DebugManager {
     static _workerStats = null;
     static _nativeInfo = null;
     static _lastNativeCounters = null;
+    static _lastReportedMaxUs = 0;
     static _lastWorkerCounters = null;
     static _lastNativeLogAt = 0;
     static _lastNativeDropLogAt = 0;
@@ -221,6 +222,7 @@ registerProcessor('dropout-detector-processor', DropoutDetectorProcessor);
         DebugManager._lastNativeCounters = null;
         DebugManager._lastWorkerCounters = null;
         DebugManager._lastWorkerSample = null;
+        DebugManager._lastReportedMaxUs = 0;
         DebugManager._renderPct = null;
         DebugManager._push('sys', 'VERBOSE DEBUG OFF.');
         DebugManager._updateUI();
@@ -332,6 +334,7 @@ registerProcessor('dropout-detector-processor', DropoutDetectorProcessor);
         });
         window.addEventListener('native-audio-device-lost', (event) => {
             DebugManager._lastNativeDropLogAt = 0;
+            DebugManager._lastReportedMaxUs = 0;
             if (!DebugManager.enabled) return;
             DebugManager._push('error', `[DEVICE LOST] ${DebugManager._summarize(event && event.detail)}`);
             DebugManager.snapshot('native device lost');
@@ -367,11 +370,15 @@ registerProcessor('dropout-detector-processor', DropoutDetectorProcessor);
         const block = stats.bufferFrames || (info && (info.outputBufferFrames || info.blockFrames)) || 0;
         const rate = stats.sampleRate || (info && info.sampleRate) || 0;
         const budgetUs = block > 0 && rate > 0 ? (block / rate) * 1_000_000 : 0;
-        if (budgetUs > 0 && (stats.maxCallbackUs || 0) > budgetUs) {
+        const maxUs = Number(stats.maxCallbackUs) || 0;
+        // maxCallbackUs is a session high-water mark. Log it only when it grows,
+        // otherwise one old spike would re-log every second forever.
+        if (budgetUs > 0 && maxUs > budgetUs && maxUs > (DebugManager._lastReportedMaxUs || 0)) {
             budgetOver = true;
         }
         if ((drops.length || budgetOver) && now - DebugManager._lastNativeDropLogAt >= 1000) {
             DebugManager._lastNativeDropLogAt = now;
+            if (budgetOver) DebugManager._lastReportedMaxUs = maxUs;
             DebugManager._push('error', `[NATIVE DROPOUT] ${drops.length ? drops.join(', ') : 'callback over budget'} — ${DebugManager._nativeStatsLine(stats, info)}`);
             if (drops.length > 4) DebugManager.snapshot('repeated native dropouts');
         }
